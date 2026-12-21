@@ -1,33 +1,62 @@
 import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
-import { Role } from "@prisma/client";
+import { overviewKey, readOverview, writeOverview, refreshOverviewOnce, loadOverviewOnce, invalidateOverview } from "../utils/overviewCache";
+
+async function buildOverviewCharts(req: Request, period: string) {
+  const where = req.schoolId ? { schoolId: req.schoolId } : {};
+  const now = new Date();
+  const buckets: { name: string; start: Date; end: Date; total: number; collected: number }[] = [];
+  const count = period === "today" ? 6 : period === "week" ? 7 : period === "month" ? 4 : 6;
+  for (let i = count - 1; i >= 0; i--) {
+    let start: Date, end: Date, name: string;
+    if (period === "today") {
+      start = new Date(now); start.setHours(start.getHours() - i * 4, 0, 0, 0);
+      end = new Date(start.getTime() + 4 * 3600000); name = start.toLocaleTimeString("en-US", { hour: "numeric" });
+    } else if (period === "week") {
+      start = new Date(now); start.setDate(start.getDate() - i); start.setHours(0, 0, 0, 0);
+      end = new Date(start); end.setDate(end.getDate() + 1); name = start.toLocaleDateString("en-US", { weekday: "short" });
+    } else if (period === "month") {
+      end = new Date(now); end.setDate(end.getDate() - i * 7); end.setHours(0, 0, 0, 0);
+      start = new Date(end); start.setDate(start.getDate() - 7); name = i ? `${i}w ago` : "This Week";
+    } else {
+      start = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      end = new Date(now.getFullYear(), now.getMonth() - i + 1, 1); name = start.toLocaleDateString("en-US", { month: "short" });
+    }
+    buckets.push({ name, start, end, total: 0, collected: 0 });
+  }
+  const [attendance, classes, payments, totals] = await Promise.all([
+    prisma.attendance.groupBy({ by: ["classId", "status"], where: { ...where, date: { gte: new Date(now.getTime() - 30 * 86400000) } }, _count: { _all: true } }),
+    prisma.schoolClass.findMany({ where, select: { id: true, name: true, section: true } }),
+    prisma.payment.findMany({ where, take: 200, orderBy: { createdAt: "desc" }, select: { paidAt: true, createdAt: true, amount: true } }),
+    Promise.all(buckets.map(b => prisma.invoice.aggregate({ where: { ...where, createdAt: { gte: b.start, lt: b.end } }, _sum: { totalAmount: true, paid: true } }))),
+  ]);
+  totals.forEach((t, i) => { buckets[i].total = Number(t._sum.totalAmount || 0); buckets[i].collected = Number(t._sum.paid || 0); });
+  const revenue = new Map<string, number>();
+  for (const p of payments) {
+    const d = p.paidAt || p.createdAt;
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+    revenue.set(key, (revenue.get(key) || 0) + Number(p.amount));
+  }
+  return {
+    feesCollectionTrend: buckets,
+    monthlyRevenue: Array.from(revenue, ([month, amount]) => ({ month, amount })).sort((a, b) => a.month.localeCompare(b.month)),
+    classSuccessVsFail: classes.map(c => {
+      const rows = attendance.filter(a => a.classId === c.id);
+      const samples = rows.reduce((n, a) => n + a._count._all, 0);
+      const present = rows.find(a => a.status === "PRESENT")?._count._all || 0;
+      const passRate = samples ? Math.round(present / samples * 1000) / 10 : 0;
+      return { classId: c.id, label: `${c.name} ${c.section}`.trim(), passRate, failRate: Math.max(0, Math.round((100 - passRate) * 10) / 10), samples };
+    })
+  };
+}
 
 /** Dashboard stats & charts aggregated from multiple tables */
-// Cache object to store overview data per school
-const overviewCache = new Map<string, { data: any; timestamp: number }>();
-const CACHE_TTL = 60 * 1000; // 1 minute
-
-export const getOverview = asyncHandler(async (req: Request, res: Response) => {
+async function buildOverview(req: Request, includeCharts = true) {
   const schoolId = req.schoolId;
   const userId = req.userId;
   
-  const cacheKey = `${schoolId}-${userId}`;
-  const now = Date.now();
-
-  // Check cache first
-  if (schoolId && overviewCache.has(cacheKey)) {
-    const cached = overviewCache.get(cacheKey)!;
-    if (now - cached.timestamp < CACHE_TTL) {
-      console.log("DEBUG: Serving overview from cache for schoolId:", schoolId);
-      res.json({ success: true, data: cached.data, _cached: true });
-      return;
-    }
-  }
-
-  console.log("DEBUG: getOverview fetching from DB for schoolId:", schoolId);
-
-  try {
+  {
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
     const todayEnd = new Date();
@@ -57,10 +86,7 @@ export const getOverview = asyncHandler(async (req: Request, res: Response) => {
       classes,
       paymentsAgg,
       schools,
-      // NEW CONCURRENT QUERIES
-      attStudPresent, attStudAbsent, attStudLate, attStudEmerg,
-      attTeachPresent, attTeachAbsent, attTeachLate, attTeachEmerg,
-      attDrivePresent, attDriveAbsent, attDriveLate, attDriveEmerg,
+      attendanceCounts,
       pendingLeavesList,
       upcomingEventsList,
       totalEarningsVal,
@@ -93,21 +119,7 @@ export const getOverview = asyncHandler(async (req: Request, res: Response) => {
       prisma.payment.aggregate({ where, _sum: { amount: true } }).catch(() => ({ _sum: { amount: 0 } })),
       schoolId ? Promise.resolve(0) : prisma.school.count().catch(() => 0),
 
-      // Attendance Student
-      prisma.attendance.count({ where: { ...where, type: "STUDENT", status: "PRESENT", date: { gte: todayStart } } }).catch(() => 0),
-      prisma.attendance.count({ where: { ...where, type: "STUDENT", status: "ABSENT", date: { gte: todayStart } } }).catch(() => 0),
-      prisma.attendance.count({ where: { ...where, type: "STUDENT", status: "LATE", date: { gte: todayStart } } }).catch(() => 0),
-      prisma.attendance.count({ where: { ...where, type: "STUDENT", status: "EMERGENCY", date: { gte: todayStart } } }).catch(() => 0),
-      // Attendance Teacher
-      prisma.attendance.count({ where: { ...where, type: "TEACHER", status: "PRESENT", date: { gte: todayStart } } }).catch(() => 0),
-      prisma.attendance.count({ where: { ...where, type: "TEACHER", status: "ABSENT", date: { gte: todayStart } } }).catch(() => 0),
-      prisma.attendance.count({ where: { ...where, type: "TEACHER", status: "LATE", date: { gte: todayStart } } }).catch(() => 0),
-      prisma.attendance.count({ where: { ...where, type: "TEACHER", status: "EMERGENCY", date: { gte: todayStart } } }).catch(() => 0),
-      // Attendance Driver
-      prisma.attendance.count({ where: { ...where, type: "DRIVER", status: "PRESENT", date: { gte: todayStart } } }).catch(() => 0),
-      prisma.attendance.count({ where: { ...where, type: "DRIVER", status: "ABSENT", date: { gte: todayStart } } }).catch(() => 0),
-      prisma.attendance.count({ where: { ...where, type: "DRIVER", status: "LATE", date: { gte: todayStart } } }).catch(() => 0),
-      prisma.attendance.count({ where: { ...where, type: "DRIVER", status: "EMERGENCY", date: { gte: todayStart } } }).catch(() => 0),
+      prisma.attendance.groupBy({ by: ["type", "status"], where: { ...where, date: { gte: todayStart } }, _count: { _all: true } }),
 
       // Other lists
       prisma.leaveRequest.findMany({ where: { ...where, status: "PENDING" }, include: { student: { include: { user: true } }, teacher: { include: { user: true } } }, take: 10, orderBy: { applyDate: "desc" } }).catch(() => []),
@@ -128,6 +140,10 @@ export const getOverview = asyncHandler(async (req: Request, res: Response) => {
       prisma.invoice.count({ where: { ...where, status: "UNPAID" } }).catch(() => 0),
     ]);
 
+    const attendanceCount = (type: string, status: string) => attendanceCounts.find(r => r.type === type && r.status === status)?._count._all || 0;
+    const attStudPresent = attendanceCount("STUDENT", "PRESENT"), attStudAbsent = attendanceCount("STUDENT", "ABSENT"), attStudLate = attendanceCount("STUDENT", "LATE"), attStudEmerg = attendanceCount("STUDENT", "EMERGENCY");
+    const attTeachPresent = attendanceCount("TEACHER", "PRESENT"), attTeachAbsent = attendanceCount("TEACHER", "ABSENT"), attTeachLate = attendanceCount("TEACHER", "LATE"), attTeachEmerg = attendanceCount("TEACHER", "EMERGENCY");
+    const attDrivePresent = attendanceCount("DRIVER", "PRESENT"), attDriveAbsent = attendanceCount("DRIVER", "ABSENT"), attDriveLate = attendanceCount("DRIVER", "LATE"), attDriveEmerg = attendanceCount("DRIVER", "EMERGENCY");
     const calculateChange = (current: number, previous: number) => {
       if (previous === 0) return current > 0 ? 100 : 0;
       return Math.round(((current - previous) / previous) * 100);
@@ -140,10 +156,10 @@ export const getOverview = asyncHandler(async (req: Request, res: Response) => {
 
     // 2. Charts & Lists
     const [attendanceToday, attendance30d, classesList, paymentsRecent, announcements, notifications] = await Promise.all([
-      prisma.attendance.findMany({ where: { ...where, date: { gte: todayStart, lte: todayEnd } } }).catch(() => []),
-      prisma.attendance.findMany({ where: { ...where, date: { gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } } }).catch(() => []),
+      prisma.attendance.groupBy({ by: ["status"], where: { ...where, date: { gte: todayStart, lte: todayEnd } }, _count: { _all: true } }),
+      includeCharts ? prisma.attendance.groupBy({ by: ["classId", "status"], where: { ...where, date: { gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } }, _count: { _all: true } }) : Promise.resolve([]),
       prisma.schoolClass.findMany({ where, select: { id: true, name: true, section: true, maxCapacity: true, roomNumber: true, floor: true, _count: { select: { students: true } } } }).catch(() => []),
-      prisma.payment.findMany({ where, take: 200, orderBy: { createdAt: "desc" } }).catch(() => []),
+      includeCharts ? prisma.payment.findMany({ where, take: 200, orderBy: { createdAt: "desc" }, select: { paidAt: true, createdAt: true, amount: true } }) : Promise.resolve([]),
       prisma.announcement.findMany({ where, take: 5, orderBy: { createdAt: "desc" } }).catch(() => []),
       prisma.notification.findMany({ 
         where: { ...where, OR: [{ recipientId: userId }, { recipientId: null }] },
@@ -153,8 +169,8 @@ export const getOverview = asyncHandler(async (req: Request, res: Response) => {
     ]);
 
     // 3. Process data
-    const totalAttendance = attendanceToday.length;
-    const presentCount = attendanceToday.filter((a: any) => a.status === "PRESENT").length;
+    const totalAttendance = attendanceToday.reduce((sum, row) => sum + row._count._all, 0);
+    const presentCount = attendanceToday.find(row => row.status === "PRESENT")?._count._all || 0;
     const attendanceRateToday = totalAttendance === 0 ? 0 : Math.round((presentCount / totalAttendance) * 100);
 
     const revenueByMonth = new Map<string, number>();
@@ -170,13 +186,13 @@ export const getOverview = asyncHandler(async (req: Request, res: Response) => {
       .sort((a, b) => a.month.localeCompare(b.month));
 
     const byClass = new Map<string, { present: number; total: number }>();
-    for (const row of (attendance30d as any[])) {
+    for (const row of attendance30d) {
       if (!row.classId) continue;
       const cid = row.classId;
       if (!byClass.has(cid)) byClass.set(cid, { present: 0, total: 0 });
       const c = byClass.get(cid)!;
-      c.total += 1;
-      if (row.status === "PRESENT") c.present += 1;
+      c.total += row._count._all;
+      if (row.status === "PRESENT") c.present += row._count._all;
     }
 
     // 4. Fees Collection Trend (Dynamic Period)
@@ -225,22 +241,14 @@ export const getOverview = asyncHandler(async (req: Request, res: Response) => {
       }
     }
 
-    const invoicesRecent = await prisma.invoice.findMany({
-      where: {
-        ...where,
-        createdAt: { gte: feesCollectionTrend[0].start }
-      },
-      orderBy: { createdAt: "asc" },
-    }).catch(() => []);
-
-    for (const inv of (invoicesRecent as any[])) {
-      const invDate = new Date(inv.createdAt);
-      const entry = feesCollectionTrend.find(t => invDate >= t.start && invDate <= t.end);
-      if (entry) {
-        entry.total += Number(inv.totalAmount || 0);
-        entry.collected += Number(inv.paid || 0);
-      }
-    }
+    // Aggregate each displayed interval in the database without transferring invoices.
+    const invoiceTotals = includeCharts ? await Promise.all(feesCollectionTrend.map((bucket) =>
+      prisma.invoice.aggregate({ where: { ...where, createdAt: { gte: bucket.start, lte: bucket.end } }, _sum: { totalAmount: true, paid: true } })
+    )) : [];
+    invoiceTotals.forEach((total, index) => {
+      feesCollectionTrend[index].total = Number(total._sum.totalAmount || 0);
+      feesCollectionTrend[index].collected = Number(total._sum.paid || 0);
+    });
     
     const classSuccessVsFail = (classesList as any[]).map((c) => {
       const agg = byClass.get(c.id) ?? { present: 0, total: 0 };
@@ -351,30 +359,32 @@ export const getOverview = asyncHandler(async (req: Request, res: Response) => {
       }
     };
 
-    // Save to cache before returning
-    if (schoolId) {
-      overviewCache.set(cacheKey, { data: resData, timestamp: Date.now() });
-    }
+    return resData;
+  }
+}
 
-    res.json({
-      success: true,
-      data: resData,
-    });
-  } catch (err: any) {
-    console.error("FATAL OVERVIEW ERROR:", err);
-    res.status(500).json({ success: false, message: "Internal server error during dashboard aggregation", error: err.message });
+export const getOverview = asyncHandler(async (req: Request, res: Response) => {
+  const period = ["today", "week", "month", "last6months"].includes(String(req.query.period)) ? String(req.query.period) : "last6months";
+  const section = req.query.section === "summary" ? "summary" : req.query.section === "charts" ? "charts" : "full";
+  const started = Date.now();
+  // Unscoped requests can contain platform totals and must not share a school cache.
+  const key = req.schoolId ? await overviewKey(req.schoolId, req.userId, `${period}:${section}`) : null;
+  const cached = key ? await readOverview(key) : null;
+  const build = () => section === "charts" ? buildOverviewCharts(req, period) : buildOverview(req, section === "full");
+  if (cached && key) {
+    if (cached.stale) refreshOverviewOnce(key, async () => writeOverview(key, await build()));
+    res.setHeader("Server-Timing", `overview;dur=${Date.now() - started}`);
+    res.json({ success: true, data: cached.data, _cached: true });
+  } else {
+    const data = key ? await loadOverviewOnce(key, async () => {
+      const result = await build();
+      await writeOverview(key, result);
+      return result;
+    }) : await build();
+    res.setHeader("Server-Timing", `overview;dur=${Date.now() - started}`);
+    res.json({ success: true, data });
   }
 });
 
 /** Utility to clear dashboard cache for a school (call when data changes) */
-export const clearDashboardCache = (schoolId?: string) => {
-  if (!schoolId) {
-    overviewCache.clear();
-    return;
-  }
-  for (const key of Array.from(overviewCache.keys())) {
-    if (key.startsWith(schoolId)) {
-      overviewCache.delete(key);
-    }
-  }
-};
+export const clearDashboardCache = invalidateOverview;

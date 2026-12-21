@@ -10,6 +10,7 @@ import { initWebSocket } from "./config/websocket";
 import { startOverdueChecker } from "./cron/checkOverdueInvoices";
 import routes from "./routes";
 import { logger } from "./utils/logger";
+import { invalidateOverview } from "./utils/overviewCache";
 
 const app = express();
 const httpServer = createServer(app);
@@ -66,6 +67,16 @@ if (env.nodeEnv === "development") {
 
 app.use("/api", (_req, res, next) => {
   res.setHeader("Cache-Control", "no-store, private");
+  const started = performance.now();
+  res.once("finish", () => {
+    const durationMs = Math.round(performance.now() - started);
+    if (durationMs >= 1000) logger.warn("Slow API request", { method: _req.method, path: _req.route?.path || _req.baseUrl, durationMs, status: res.statusCode });
+  });
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(_req.method)) {
+    res.once("finish", () => {
+      if (res.statusCode >= 200 && res.statusCode < 300 && _req.schoolId) invalidateOverview(_req.schoolId);
+    });
+  }
   next();
 }, apiLimiter, routes);
 

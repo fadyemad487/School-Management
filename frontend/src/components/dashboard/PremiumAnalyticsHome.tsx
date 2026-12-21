@@ -48,33 +48,43 @@ export function PremiumAnalyticsHome() {
 
   // Fetch real notifications
   const { data: notifData, refetch: refetchNotifs } = useQuery({
-    queryKey: ["notifications"],
+    queryKey: ["notifications", user?.schoolId, user?.id],
     queryFn: async () => (await api.get("/notifications")).data.data,
     staleTime: 0,
     refetchOnMount: "always",
+    enabled: !!user,
   });
   const notifications = useMemo(() => (Array.isArray(notifData) ? notifData.slice(0, 5) : []), [notifData]);
 
   const [feesPeriod, setFeesPeriod] = useState<string>("last6months");
 
   // Fetch real overview data
-  const { data: ov, isLoading: ovLoading, isFetching: ovFetching, error: ovError, refetch: refetchOv } = useQuery({
-    queryKey: ["overview", feesPeriod],
+  const { data: summary, isFetching: ovFetching, error: ovError, refetch: refetchOv } = useQuery({
+    queryKey: ["overview", user?.schoolId, user?.id, feesPeriod, "summary"],
     queryFn: async () => {
       try {
-        const res = await api.get<{ data: DashboardOverview }>(`/dashboard/overview?period=${feesPeriod}`);
-        console.log("Overview API Response:", res.data);
+        const res = await api.get<{ data: DashboardOverview }>(`/dashboard/overview?period=${feesPeriod}&section=summary`);
         return res.data.data;
       } catch (err) {
         console.error("Overview API Error:", err);
         throw err;
       }
     },
-    staleTime: 0,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: true,
-    refetchInterval: 60000, // Sync every 60s to save DB resources
+    enabled: !!user,
+    staleTime: 60000,
+    refetchOnMount: true,
+    refetchOnWindowFocus: false,
+    refetchInterval: 60000,
   });
+  const { data: charts, refetch: refetchCharts } = useQuery({
+    queryKey: ["overview", user?.schoolId, user?.id, feesPeriod, "charts"],
+    queryFn: async () => (await api.get<{ data: Partial<DashboardOverview> }>(`/dashboard/overview?period=${feesPeriod}&section=charts`)).data.data,
+    enabled: !!user && !!summary,
+    staleTime: 60000,
+    refetchInterval: 60000,
+    refetchOnWindowFocus: false,
+  });
+  const ov = summary ? { ...summary, ...charts } : undefined;
 
   const pendingLeaves = useMemo(() => (Array.isArray(ov?.pendingLeaves) ? ov.pendingLeaves : []), [ov?.pendingLeaves]);
 
@@ -83,9 +93,10 @@ export function PremiumAnalyticsHome() {
 
   // Fetch events for the specific month in overview
   const { data: ovEventsData, refetch: refetchEvents } = useQuery({
-    queryKey: ["ovSchedules", ovCalendarDate.getMonth(), ovCalendarDate.getFullYear()],
+    queryKey: ["ovSchedules", user?.schoolId, user?.id, ovCalendarDate.getMonth(), ovCalendarDate.getFullYear()],
     queryFn: async () => (await api.get(`/schedules?month=${ovCalendarDate.getMonth()}&year=${ovCalendarDate.getFullYear()}`)).data.data,
     refetchOnMount: true,
+    enabled: !!user,
     refetchInterval: 60000, // Sync every 60s to save DB resources
   });
   const ovEvents = Array.isArray(ovEventsData) ? ovEventsData : [];
@@ -184,6 +195,7 @@ export function PremiumAnalyticsHome() {
 
   const handleManualRefresh = () => {
     refetchOv();
+    refetchCharts();
     refetchNotifs();
     refetchEvents();
     setNow(new Date());
@@ -214,8 +226,8 @@ export function PremiumAnalyticsHome() {
         <div className={styles.welcomeRight}>
           <div className={styles.statusPill}>
             <button
-              onClick={() => window.location.reload()}
-              title={isAr ? "تحديث الصفحة بالكامل" : "Full Page Refresh"}
+              onClick={handleManualRefresh}
+              title={isAr ? "تحديث البيانات" : "Refresh data"}
               className={styles.refreshIconButton}
             >
               <RefreshCw size={12} className={ovFetching ? styles.spin : ""} />
@@ -350,7 +362,7 @@ export function PremiumAnalyticsHome() {
           <div style={{ height: 240 }}>
             <ResponsiveContainer width="100%" height="100%" minWidth={0}>
               <BarChart
-                data={(ov?.feesCollectionTrend || feesData).map((d: any) => ({
+                data={(charts?.feesCollectionTrend || []).map((d: any) => ({
                   ...d,
                   remaining: Math.max(0, Number(d.total) - Number(d.collected))
                 }))}
