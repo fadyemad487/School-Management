@@ -46,7 +46,7 @@ const buildRegisterSchema = (isAr: boolean) => z.object({
   name: z.string().min(2),
   email: z.string().email().regex(latinRegex, "English characters only"),
   password: z.string().min(8, passwordPolicyMessage(isAr)).max(128, passwordPolicyMessage(isAr)).regex(STRONG_PASSWORD_PATTERN, passwordPolicyMessage(isAr)).regex(latinRegex, "English characters only"),
-  schoolId: z.string().min(3, "Invalid School ID").regex(/^[A-Za-z0-9\-_]+$/, "ID must be in English"),
+  schoolId: z.string().regex(/^[0-9]{3,}$/, isAr ? "أدخل 3 أرقام على الأقل" : "Enter at least 3 digits"),
   agree: z.boolean().refine((v) => v === true, "Required")
 });
 
@@ -222,22 +222,25 @@ export function AuthModal({ isOpen, initialMode = 'login', onClose }: AuthModalP
 
   // Real-time School ID check
   useEffect(() => {
-    if (!registerSchoolId || registerSchoolId.length < 3) {
+    setIsSchoolIdValid(null);
+    setIsCheckingSchoolId(false);
+    if (!/^[0-9]{3,}$/.test(registerSchoolId || "")) {
       setIsSchoolIdValid(null);
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(async () => {
       setIsCheckingSchoolId(true);
       try {
         const { data } = await api.get(`/auth/check-school-id/${registerSchoolId}`);
-        setIsSchoolIdValid(data.data.available);
+        if (!cancelled) setIsSchoolIdValid(data.data.available);
       } catch (err) {
-        setIsSchoolIdValid(null);
+        if (!cancelled) setIsSchoolIdValid(null);
       } finally {
-        setIsCheckingSchoolId(false);
+        if (!cancelled) setIsCheckingSchoolId(false);
       }
     }, 500);
-    return () => clearTimeout(timer);
+    return () => { cancelled = true; clearTimeout(timer); };
   }, [registerSchoolId]);
 
   // Real-time School Name check
@@ -622,9 +625,12 @@ export function AuthModal({ isOpen, initialMode = 'login', onClose }: AuthModalP
                       <label>{isAr ? "معرف المدرسة (School ID)" : "School ID (Short code)"}</label>
                       <input
                         type="text"
-                        placeholder="e.g. alamal-school"
+                        inputMode="numeric"
+                        pattern="[0-9]*"
+                        placeholder="e.g. 123456"
                         {...registerForm.register("schoolId")}
                       />
+                      {registerSchoolId && !/^[0-9]{3,}$/.test(registerSchoolId) && <div className="cv-field-error"><AlertCircle size={14} /> {isAr ? "أدخل 3 أرقام على الأقل" : "Enter at least 3 digits"}</div>}
                       {isCheckingSchoolId && <span className="cv-checking-hint">{isAr ? "جاري التحقق من المعرف..." : "Checking ID..."}</span>}
                       {isSchoolIdValid === true && <div className="cv-field-success" style={{ color: "#22B573", fontSize: "0.82rem", fontWeight: 600, marginTop: 4 }}>✓ {isAr ? "المعرف متاح" : "ID is available"}</div>}
                       {isSchoolIdValid === false && <div className="cv-field-error"><AlertCircle size={14} /> {isAr ? "المعرف مستخدم بالفعل" : "ID already taken"}</div>}

@@ -30,7 +30,7 @@ const registerSchema = z.object({
   name: z.string().min(2, "School name must be at least 2 characters."),
   email: z.string().email("Please enter a valid email address."),
   password: z.string().min(8).max(128).regex(strongPasswordPattern, "Password must be 8–128 characters and include lowercase, uppercase, a number, and a symbol."),
-  schoolId: z.string().min(3, "School ID must be at least 3 characters.")
+  schoolId: z.string().regex(/^[0-9]{3,}$/, "School ID must contain at least 3 digits only.")
 });
 
 const linkedProviderSchema = z.object({
@@ -269,8 +269,8 @@ export const register = asyncHandler(async (req: Request, res: Response) => {
 export const checkSchoolId = asyncHandler(async (req: Request, res: Response) => {
   const { code } = req.params;
 
-  if (!code || (code as string).length < 3) {
-    throw new ValidationError("School ID must be at least 3 characters.", "schoolId");
+  if (typeof code !== "string" || !/^[0-9]{3,}$/.test(code)) {
+    throw new ValidationError("School ID must contain at least 3 digits only.", "schoolId");
   }
 
   const existing = await prisma.school.findUnique({
