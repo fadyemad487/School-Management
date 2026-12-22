@@ -5,29 +5,47 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useTranslation, type TranslationKey } from "@/lib/i18n";
 import { CheckCircle2, XCircle, Clock, FileText } from "lucide-react";
+import { PaginationControls } from "@/components/shared/PaginationControls";
 
 export default function AttendancePage() {
   const { t, isAr } = useTranslation();
   const [selectedClass, setSelectedClass] = useState("");
   const [attendanceDate, setAttendanceDate] = useState(new Date().toISOString().split("T")[0]);
+  const [page, setPage] = useState(1);
 
   const { data: classes } = useQuery({ queryKey: ["classes"], queryFn: async () => (await api.get("/classes")).data.data });
-  const { data: students } = useQuery({ queryKey: ["students"], queryFn: async () => (await api.get("/students")).data.data });
-  const { data: attendanceRecords } = useQuery({ queryKey: ["attendance"], queryFn: async () => (await api.get("/attendance")).data.data });
+  const { data: studentsResponse } = useQuery({
+    queryKey: ["attendance-students", selectedClass, page],
+    queryFn: async () => (await api.get("/students", { params: { page, limit: 100, classId: selectedClass } })).data,
+    enabled: !!selectedClass,
+    staleTime: 30_000,
+  });
+  const students = Array.isArray(studentsResponse?.data) ? studentsResponse.data : [];
+  const studentIds = students.map((student: any) => student.id).join(",");
+  const { data: attendanceResponse } = useQuery({
+    queryKey: ["attendance", selectedClass, attendanceDate, studentIds],
+    queryFn: async () => (await api.get("/attendance", { params: { page: 1, limit: 100, classId: selectedClass, date: attendanceDate, studentIds } })).data,
+    enabled: !!selectedClass && !!studentIds,
+    staleTime: 30_000,
+  });
+  const attendanceRecords = Array.isArray(attendanceResponse?.data) ? attendanceResponse.data : [];
+  const { data: attendanceStats } = useQuery({
+    queryKey: ["attendance-stats", selectedClass, attendanceDate],
+    queryFn: async () => (await api.get("/attendance/stats", { params: { classId: selectedClass, date: attendanceDate } })).data.data,
+    enabled: !!selectedClass,
+    staleTime: 30_000,
+  });
 
   const classStudents = useMemo(() => {
     if (!selectedClass || !students) return [];
-    return students.filter((s: any) => s.classId === selectedClass);
+    return students;
   }, [students, selectedClass]);
 
   // Filter attendance records for the selected class and date
   const todaysAttendance = useMemo(() => {
     if (!attendanceRecords || !selectedClass) return [];
-    return attendanceRecords.filter((record: any) => {
-      const recordDate = new Date(record.date).toISOString().split("T")[0];
-      return record.classId === selectedClass && recordDate === attendanceDate;
-    });
-  }, [attendanceRecords, selectedClass, attendanceDate]);
+    return attendanceRecords;
+  }, [attendanceRecords, selectedClass]);
 
   // Map student ID to their attendance record
   const attendanceMap = useMemo(() => {
@@ -38,25 +56,7 @@ export default function AttendancePage() {
     return map;
   }, [todaysAttendance]);
 
-  const stats = useMemo(() => {
-    let present = 0;
-    let absent = 0;
-    let late = 0;
-    let excused = 0;
-    let unrecorded = 0;
-
-    classStudents.forEach((s: any) => {
-      const record = attendanceMap[s.id];
-      if (!record) {
-        unrecorded++;
-      } else if (record.status === "PRESENT") present++;
-      else if (record.status === "ABSENT") absent++;
-      else if (record.status === "LATE") late++;
-      else if (record.status === "EXCUSED") excused++;
-    });
-
-    return { present, absent, late, excused, unrecorded };
-  }, [classStudents, attendanceMap]);
+  const stats = attendanceStats || { present: 0, absent: 0, late: 0, excused: 0, unrecorded: 0 };
 
   const renderStatusBadge = (status: string | undefined) => {
     if (!status) return <span style={{ color: "var(--dash-muted-strong)", fontSize: "14px" }}>{isAr ? "لم يُسجل بعد" : "Not recorded"}</span>;
@@ -82,7 +82,7 @@ export default function AttendancePage() {
             <label style={{ display: "block", fontSize: "14px", fontWeight: 600, color: "var(--glass-text-secondary)", marginBottom: "8px" }}>{isAr ? "اختر الفصل" : "Select Class"}</label>
             <select 
               value={selectedClass} 
-              onChange={e => setSelectedClass(e.target.value)}
+              onChange={e => { setSelectedClass(e.target.value); setPage(1); }}
               style={{ width: "100%", padding: "12px", background: "rgba(0,0,0,0.02)", border: "1px solid var(--glass-border)", borderRadius: "10px", color: "var(--glass-text-primary)", outline: "none" }}
             >
               <option value="">{isAr ? "اختر..." : "Select..."}</option>
@@ -94,7 +94,7 @@ export default function AttendancePage() {
             <input 
               type="date" 
               value={attendanceDate} 
-              onChange={e => setAttendanceDate(e.target.value)}
+              onChange={e => { setAttendanceDate(e.target.value); setPage(1); }}
               style={{ width: "100%", padding: "12px", background: "rgba(0,0,0,0.02)", border: "1px solid var(--glass-border)", borderRadius: "10px", color: "var(--glass-text-primary)", outline: "none" }}
             />
           </div>
@@ -126,7 +126,7 @@ export default function AttendancePage() {
           <div className="premium-table-wrapper card-glass" style={{ padding: "0", overflow: "hidden" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "16px 20px", borderBottom: "1px solid var(--glass-border)", background: "rgba(0,0,0,0.01)" }}>
               <div style={{ fontWeight: 600, color: "var(--glass-text-primary)" }}>
-                {isAr ? `تلاميذ الفصل (${classStudents.length})` : `Class Students (${classStudents.length})`}
+                {isAr ? `تلاميذ الفصل (${studentsResponse?.meta?.total || 0})` : `Class Students (${studentsResponse?.meta?.total || 0})`}
               </div>
             </div>
             <table className="premium-table">
@@ -158,6 +158,7 @@ export default function AttendancePage() {
               </tbody>
             </table>
           </div>
+          <PaginationControls page={page} limit={studentsResponse?.meta?.limit || 100} total={studentsResponse?.meta?.total || 0} isAr={isAr} onPageChange={setPage} />
         </>
       ) : (
         <div className="card-glass" style={{ padding: "60px 20px", textAlign: "center", color: "var(--dash-muted-strong)" }}>

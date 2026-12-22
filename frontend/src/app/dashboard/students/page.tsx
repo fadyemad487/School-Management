@@ -24,11 +24,15 @@ import {
 import Link from "next/link";
 import { api } from "@/lib/api";
 import { useTranslation, type TranslationKey } from "@/lib/i18n";
+import { PaginationControls } from "@/components/shared/PaginationControls";
+import { useDebouncedValue } from "@/lib/useDebouncedValue";
 
 export default function StudentPage() {
   const { t, isAr } = useTranslation();
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const searchQuery = useDebouncedValue(search.trim(), 250);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingStudentId, setEditingStudentId] = useState<string | null>(null);
   const [formData, setFormData] = useState({
@@ -44,12 +48,22 @@ export default function StudentPage() {
     status: "ACTIVE"
   });
 
-  const { data: students, isLoading: loadingStudents, refetch } = useQuery({
-    queryKey: ["students"],
-    queryFn: async () => (await api.get("/students")).data.data,
-    staleTime: 0,
-    refetchOnMount: "always"
+  const { data: studentsResponse, isLoading: loadingStudents } = useQuery({
+    queryKey: ["students", page, searchQuery],
+    queryFn: async () => (await api.get("/students", { params: { page, limit: 25, q: searchQuery || undefined } })).data,
+    staleTime: 30_000,
+    refetchOnMount: true,
   });
+
+  const { data: statsResponse } = useQuery({
+    queryKey: ["student-stats"],
+    queryFn: async () => (await api.get("/students/stats")).data.data,
+    staleTime: 60_000,
+  });
+
+  const students = Array.isArray(studentsResponse?.data) ? studentsResponse.data : [];
+  const studentsMeta = studentsResponse?.meta;
+  const stats = statsResponse || { total: studentsMeta?.total || 0, active: 0, classes: 0 };
 
   const { data: classes } = useQuery({
     queryKey: ["classes"],
@@ -125,17 +139,7 @@ export default function StudentPage() {
     setFormData({ fullName: "", nameEn: "", nationalId: "", dob: "", gender: "MALE", email: "", gradeId: "", classId: "", rollNumber: "", status: "ACTIVE" });
   };
 
-  const filteredData = students?.filter((s: any) => 
-    s.user?.fullName?.toLowerCase().includes(search.toLowerCase()) ||
-    s.rollNumber?.toLowerCase().includes(search.toLowerCase()) ||
-    s.studentCode?.toLowerCase().includes(search.toLowerCase())
-  );
-
-  const stats = {
-    total: students?.length || 0,
-    active: students?.filter((s: any) => s.status === "ACTIVE").length || 0,
-    classes: new Set(students?.map((s: any) => s.classId)).size || 0,
-  };
+  const filteredData = students;
 
   return (
     <div className="student-module" dir={isAr ? "rtl" : "ltr"}>
@@ -205,7 +209,7 @@ export default function StudentPage() {
             type="text" 
             placeholder={isAr ? "ابحث باسم الطالب، الإيميل أو الكود..." : "Search students by name, email or code..."}
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => { setSearch(e.target.value); setPage(1); }}
             style={searchFieldStyle(isAr)}
           />
         </div>
@@ -296,6 +300,8 @@ export default function StudentPage() {
           </tbody>
         </table>
       </div>
+
+      <PaginationControls page={page} limit={studentsMeta?.limit || 25} total={studentsMeta?.total || 0} isAr={isAr} onPageChange={setPage} />
 
       {/* QUICK ADD / EDIT MODAL */}
       {isModalOpen && (

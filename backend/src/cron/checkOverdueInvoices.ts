@@ -1,79 +1,62 @@
 import { prisma } from "../config/prisma";
 
-/**
- * Smart overdue invoice checker.
- * Only locks accounts if ALL unpaid invoices for a student are overdue.
- * If the student has any unpaid invoice with a future due date, the account stays active.
- */
+const BATCH_SIZE = 250;
+const INTERVAL_MS = 60 * 60 * 1000;
+
+function chunks<T>(values: T[], size: number): T[][] {
+  const result: T[][] = [];
+  for (let index = 0; index < values.length; index += size) {
+    result.push(values.slice(index, index + size));
+  }
+  return result;
+}
+
+/** Lock student and parent credentials only when every dated unpaid invoice is overdue. */
 export async function checkOverdueInvoices() {
   const now = new Date();
   console.log(`[CRON] Checking overdue invoices at ${now.toISOString()}...`);
 
   try {
-    // Find all unpaid invoices with a due date
-    const unpaidInvoices = await prisma.invoice.findMany({
+    // Let PostgreSQL find eligible students without loading every invoice and family relation.
+    const students = await prisma.student.findMany({
       where: {
-        status: { not: "PAID" },
-        dueDate: { not: null }
+        invoices: {
+          some: { status: { not: "PAID" }, dueDate: { not: null } },
+          none: { status: { not: "PAID" }, dueDate: { gt: now } },
+        },
       },
-      include: {
-        student: {
-          include: {
-            father: true,
-            mother: true,
-            guardian: true
-          }
-        }
-      }
+      select: { id: true, fatherId: true, motherId: true, guardianId: true },
     });
 
-    if (unpaidInvoices.length === 0) {
-      console.log(`[CRON] No unpaid invoices with due dates found.`);
+    if (students.length === 0) {
+      console.log("[CRON] No overdue student accounts found.");
       return;
     }
 
-    // Group invoices by studentId
-    const byStudent = new Map<string, typeof unpaidInvoices>();
-    for (const inv of unpaidInvoices) {
-      const list = byStudent.get(inv.studentId) || [];
-      list.push(inv);
-      byStudent.set(inv.studentId, list);
-    }
+    const studentIds = students.map((student) => student.id);
+    const parentIds = [...new Set(students.flatMap((student) => [
+      student.fatherId,
+      student.motherId,
+      student.guardianId,
+    ]).filter((id): id is string => Boolean(id)))];
 
     let lockedStudents = 0;
     let lockedParents = 0;
 
-    for (const [studentId, invoices] of byStudent) {
-      // Check: does this student have ANY unpaid invoice with a FUTURE due date?
-      const hasFutureDueDate = invoices.some(
-        inv => inv.dueDate && new Date(inv.dueDate) > now
-      );
-
-      // Only lock if ALL due dates have passed (no future grace period)
-      if (hasFutureDueDate) continue;
-
-      // All invoices are overdue — lock credentials
-      const student = invoices[0].student;
-
-      const studentResult = await prisma.appCredential.updateMany({
-        where: { studentId, isActive: true },
-        data: { isActive: false }
+    for (const batch of chunks(studentIds, BATCH_SIZE)) {
+      const result = await prisma.appCredential.updateMany({
+        where: { studentId: { in: batch }, isActive: true },
+        data: { isActive: false },
       });
-      lockedStudents += studentResult.count;
+      lockedStudents += result.count;
+    }
 
-      const parentIds = [
-        student.father?.id,
-        student.mother?.id,
-        student.guardian?.id
-      ].filter(Boolean) as string[];
-
-      if (parentIds.length > 0) {
-        const parentResult = await prisma.appCredential.updateMany({
-          where: { parentId: { in: parentIds }, isActive: true },
-          data: { isActive: false }
-        });
-        lockedParents += parentResult.count;
-      }
+    for (const batch of chunks(parentIds, BATCH_SIZE)) {
+      const result = await prisma.appCredential.updateMany({
+        where: { parentId: { in: batch }, isActive: true },
+        data: { isActive: false },
+      });
+      lockedParents += result.count;
     }
 
     console.log(`[CRON] Done. Locked ${lockedStudents} student accounts and ${lockedParents} parent accounts.`);
@@ -82,16 +65,15 @@ export async function checkOverdueInvoices() {
   }
 }
 
-/**
- * Start the overdue invoice checker.
- * Runs immediately on startup, then every hour.
- */
+/** Run once on startup and schedule the next pass after each run completes. */
 export function startOverdueChecker() {
-  // Run immediately on startup
-  checkOverdueInvoices();
+  const scheduleNextRun = () => {
+    setTimeout(async () => {
+      await checkOverdueInvoices();
+      scheduleNextRun();
+    }, INTERVAL_MS);
+  };
 
-  // Then run every hour (3600000 ms)
-  const INTERVAL_MS = 60 * 60 * 1000; // 1 hour
-  setInterval(checkOverdueInvoices, INTERVAL_MS);
-  console.log(`[CRON] Overdue invoice checker started. Interval: every 1 hour.`);
+  void checkOverdueInvoices().finally(scheduleNextRun);
+  console.log("[CRON] Overdue invoice checker started. Interval: every hour.");
 }

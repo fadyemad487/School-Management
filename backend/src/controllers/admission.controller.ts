@@ -7,6 +7,7 @@ import { getIO } from "../config/websocket";
 import { clearDashboardCache } from "./dashboard.controller";
 import { requireSid } from "../utils/tenant";
 import crypto from "crypto";
+import { paginationMeta, parsePagination } from "../utils/pagination";
 
 /** Convert null schoolId to undefined for Prisma compatibility */
 function sid(req: Request): string | undefined {
@@ -45,9 +46,12 @@ export const getApplications = asyncHandler(async (req: Request, res: Response) 
   const schoolId = sid(req);
   const q = z.string().optional().parse(req.query.q);
   const status = z.string().optional().parse(req.query.status);
+  const excludeStatus = z.string().optional().parse(req.query.excludeStatus);
+  const pagination = parsePagination(req.query.page, req.query.limit);
 
   const where: any = { schoolId: schoolId as string };
   if (status) where.status = status as any;
+  else if (excludeStatus) where.status = { not: excludeStatus };
   if (q) {
     where.OR = [
       { childNameAr: { contains: q, mode: "insensitive" } },
@@ -57,17 +61,22 @@ export const getApplications = asyncHandler(async (req: Request, res: Response) 
     ];
   }
 
-  const data = await prisma.application.findMany({
+  const options = {
     where,
     include: {
       grade: true,
       father: true,
       mother: true,
     },
-    orderBy: { createdAt: "desc" },
-  });
+    orderBy: [{ createdAt: "desc" as const }, { id: "desc" as const }],
+    ...(pagination ? { skip: pagination.skip, take: pagination.limit } : {}),
+  };
+  const [data, total] = await Promise.all([
+    prisma.application.findMany(options),
+    pagination ? prisma.application.count({ where }) : Promise.resolve(null),
+  ]);
 
-  res.json({ success: true, data });
+  res.json({ success: true, data, ...(pagination ? { meta: paginationMeta(pagination, total ?? 0) } : {}) });
 });
 
 /** GET /api/admissions/stats — Get admission statistics */
@@ -199,9 +208,10 @@ export const createApplication = asyncHandler(async (req: Request, res: Response
     }
   }
 
-  const io = getIO();
-  io.to(`school:${schoolId}`).emit("dashboard:update");
   clearDashboardCache(schoolId);
+  const io = getIO();
+  io.to(`school:${schoolId}`).emit("admission:created", result);
+  io.to(`school:${schoolId}`).emit("dashboard:update");
 
   res.status(201).json({ success: true, data: result });
 });
@@ -273,8 +283,9 @@ export const updateApplication = asyncHandler(async (req: Request, res: Response
   });
 
   const io = getIO();
-  io.to(`school:${schoolId}`).emit("dashboard:update");
   clearDashboardCache(schoolId);
+  io.to(`school:${schoolId}`).emit("admission:updated", updated);
+  io.to(`school:${schoolId}`).emit("dashboard:update");
 
   res.json({ success: true, data: updated });
 });
@@ -310,7 +321,9 @@ export const changeApplicationStatus = asyncHandler(async (req: Request, res: Re
     });
   });
 
+  clearDashboardCache(schoolId);
   const io = getIO();
+  io.to(`school:${schoolId}`).emit("admission:updated", updated);
   io.to(`school:${schoolId}`).emit("dashboard:update");
 
   res.json({ success: true, data: updated });
@@ -619,9 +632,10 @@ export const convertToStudent = asyncHandler(async (req: Request, res: Response)
     }
   }
 
-  const io = getIO();
-  io.to(`school:${schoolId}`).emit("dashboard:update");
   clearDashboardCache(schoolId);
+  const io = getIO();
+  io.to(`school:${schoolId}`).emit("admission:converted", result);
+  io.to(`school:${schoolId}`).emit("dashboard:update");
 
   res.status(201).json({ success: true, data: result });
 });
@@ -654,5 +668,9 @@ export const deleteApplication = asyncHandler(async (req: Request, res: Response
     where: { id }
   });
 
+  clearDashboardCache(schoolId);
+  const io = getIO();
+  io.to(`school:${schoolId}`).emit("admission:deleted", { id });
+  io.to(`school:${schoolId}`).emit("dashboard:update");
   res.json({ success: true, message: "Application deleted" });
 });

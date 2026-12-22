@@ -9,7 +9,7 @@ export default function QueryProvider({ children }: { children: React.ReactNode 
       queries: {
         staleTime: 30 * 1000, // Keep data fresh for 30s so transitions are instantaneous
         gcTime: 10 * 60 * 1000, // Keep cache for 10 minutes
-        refetchOnMount: "always",
+        refetchOnMount: true,
         refetchOnWindowFocus: false, // Avoid redundant network calls on tab focus
         refetchOnReconnect: true,
         retry: 1,

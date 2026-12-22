@@ -17,6 +17,7 @@ EduControl is a multi-tenant school management platform for managing a school's 
 - [Deployment](#deployment)
 - [Environment variables](#environment-variables)
 - [API](#api)
+- [Performance](#performance)
 - [Scaling notes](#scaling-notes)
 
 ## Architecture
@@ -239,6 +240,38 @@ Useful public endpoints:
 | `GET` | `/api/auth/me` | Authenticated user and school profile |
 
 Most business endpoints require `Authorization: Bearer <Supabase access token>`. The API applies the authenticated user's tenant and role permissions before serving school data.
+
+Paginated list calls return the usual `data` array and a `meta` object with `page`, `limit`, `total`, and `totalPages`. The maximum page size is 100. Existing calls without page parameters remain supported on attendance, payments, invoices, admissions, and teachers.
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/students?page=1&limit=25&q=...` | Search and paginate students |
+| `GET` | `/api/students/stats` | School-wide student totals for the list cards |
+| `GET` | `/api/attendance?page=1&limit=100&classId=...&date=YYYY-MM-DD` | Load one class and date of attendance |
+| `GET` | `/api/attendance/stats?classId=...&date=YYYY-MM-DD` | Class-wide attendance totals for that date |
+| `GET` | `/api/payments?page=1&limit=25&q=...` | Search and paginate payments by student name |
+| `GET` | `/api/invoices?page=1&limit=25&q=...` | Search and paginate invoices |
+| `GET` | `/api/invoices/stats?from=ISO_DATE` | School-wide receivables and daily collection cards |
+| `GET` | `/api/admissions?page=1&limit=25&q=...` | Search and paginate admission applications |
+| `GET` | `/api/teachers?page=1&limit=25` | Paginate the teacher directory |
+
+## Performance
+
+- Dashboard totals group records by status and use one PostgreSQL query for all invoice chart intervals. School filters remain part of the database queries, and Redis keeps school-scoped overview results shared between API requests.
+- WebSocket updates invalidate the affected React Query keys. Events arriving together are grouped briefly so a single change does not trigger a refetch of every active dashboard query.
+- Schedule pages use Socket.IO updates and a 60-second backup refresh. Student, attendance, payment, invoice, admission, and teacher directories load bounded pages. Attendance rows are fetched for the visible student page while class-wide counts are aggregated separately. Student selectors use server-side search.
+- Bulk class attendance replaces per-student database operations with batched delete and insert work while keeping notification records in the same transaction.
+- The overdue invoice job asks PostgreSQL for eligible students, updates credentials in batches, and schedules the next pass only after the previous pass finishes.
+
+To measure overview response time, process memory, and active PostgreSQL connections, use a local isolated database with representative school data:
+
+```bash
+cd backend
+npm run benchmark:overview -- 10 3 summary cold
+npm run benchmark:overview -- 10 3 summary warm
+```
+
+Arguments are concurrency, rounds, dashboard section, and cache mode. The script refuses a non-local `DATABASE_URL` and disables Redis during the run. It uses up to 20 schools already present in the local database. Seed representative data before interpreting the results. This measures the overview controller and local database, not Vercel-to-Railway network latency.
 
 ## Scaling notes
 

@@ -20,18 +20,34 @@ import {
 import Link from "next/link";
 import { api } from "@/lib/api";
 import { useTranslation, type TranslationKey } from "@/lib/i18n";
+import { PaginationControls } from "@/components/shared/PaginationControls";
+import { useDebouncedValue } from "@/lib/useDebouncedValue";
 
 export default function AdmissionsPage() {
   const { t, isAr } = useTranslation();
   const [search, setSearch] = useState("");
   const [showTrash, setShowTrash] = useState(false);
+  const [page, setPage] = useState(1);
+  const searchQuery = useDebouncedValue(search.trim(), 250);
 
-  const { data, isLoading, refetch } = useQuery({
-    queryKey: ["admissions"],
-    queryFn: async () => (await api.get("/admissions")).data.data,
-    staleTime: 0,
-    refetchOnMount: "always"
+  const { data: admissionsResponse, isLoading, refetch } = useQuery({
+    queryKey: ["admissions", page, searchQuery, showTrash],
+    queryFn: async () => (await api.get("/admissions", { params: {
+      page,
+      limit: 25,
+      q: searchQuery || undefined,
+      ...(showTrash ? { status: "REJECTED" } : { excludeStatus: "REJECTED" }),
+    } })).data,
+    staleTime: 30_000,
+    refetchOnMount: true,
   });
+
+  const { data: admissionStats } = useQuery({
+    queryKey: ["admissions-stats"],
+    queryFn: async () => (await api.get("/admissions/stats")).data.data,
+    staleTime: 30_000,
+  });
+  const data = Array.isArray(admissionsResponse?.data) ? admissionsResponse.data : [];
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => api.delete(`/admissions/${id}`),
@@ -62,21 +78,14 @@ export default function AdmissionsPage() {
     return <span className="badge" style={{ background: info.bg, color: info.color, fontWeight: 700 }}>{info.label}</span>;
   };
 
+  const statusCounts = (admissionStats || {}) as Record<string, number>;
   const stats = {
-    total: data?.length || 0,
-    new: data?.filter((a: any) => a.status === "NEW").length || 0,
-    accepted: data?.filter((a: any) => a.status === "FINAL_ACCEPTED" || a.status === "CONVERTED").length || 0,
+    total: Object.values(statusCounts).reduce((total, count) => total + count, 0),
+    new: statusCounts.NEW || 0,
+    accepted: (statusCounts.FINAL_ACCEPTED || 0) + (statusCounts.CONVERTED || 0),
   };
 
-  const filteredData = data?.filter((a: any) => {
-    const matchesSearch = (a.childNameAr?.toLowerCase() || "").includes(search.toLowerCase()) ||
-                         (a.applicationNo?.toLowerCase() || "").includes(search.toLowerCase());
-    
-    if (showTrash) {
-      return matchesSearch && a.status === "REJECTED";
-    }
-    return matchesSearch && a.status !== "REJECTED";
-  });
+  const filteredData = data;
 
   return (
     <div className="admissions-module">
@@ -91,7 +100,7 @@ export default function AdmissionsPage() {
         <div style={{ display: "flex", gap: "12px" }}>
           <button 
             className={`btn ${showTrash ? 'primary' : 'outline'}`} 
-            onClick={() => setShowTrash(!showTrash)}
+            onClick={() => { setShowTrash(!showTrash); setPage(1); }}
             style={{ borderRadius: "14px", padding: "14px 28px", border: showTrash ? "none" : "1px solid #f87171", color: showTrash ? "#fff" : "#f87171" }}
           >
             <Trash2 size={20} /> {showTrash ? (isAr ? "الطلبات النشطة" : "Active Applications") : (isAr ? "سلة المحذوفات" : "Trash / Rejected")}
@@ -169,7 +178,7 @@ export default function AdmissionsPage() {
             type="text"
             placeholder={isAr ? "ابحث باسم الطالب أو رقم الطلب..." : "Search by student name or application ID..."}
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => { setSearch(e.target.value); setPage(1); }}
             style={{
               width: "100%",
               background: "var(--glass-input-bg)",
@@ -261,6 +270,8 @@ export default function AdmissionsPage() {
           </tbody>
         </table>
       </div>
+
+      <PaginationControls page={page} limit={admissionsResponse?.meta?.limit || 25} total={admissionsResponse?.meta?.total || 0} isAr={isAr} onPageChange={setPage} />
 
       <style jsx>{`
         .btn-icon {

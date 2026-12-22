@@ -9,6 +9,7 @@ import { getIO } from "../config/websocket";
 import { clearDashboardCache } from "./dashboard.controller";
 import crypto from "crypto";
 import { OPENROUTER_MAX_TOKENS, OPENROUTER_MODEL } from "../utils/openrouter";
+import { paginationMeta, parsePagination } from "../utils/pagination";
 
 // Helper for password
 function generateRandomPassword(length = 6): string {
@@ -24,28 +25,46 @@ function hashPassword(pw: string): string {
   return crypto.createHash("sha256").update(pw).digest("hex");
 }
 
-export const paginationSchema = z.object({
-  page: z.coerce.number().min(1).default(1),
-  limit: z.coerce.number().min(1).max(100).default(10)
-});
-
 export const getStudents = asyncHandler(async (req: Request, res: Response) => {
-  const { page, limit } = paginationSchema.parse(req.query);
+  const pagination = parsePagination(req.query.page, req.query.limit) ?? { page: 1, limit: 10, skip: 0 };
   const schoolId = req.schoolId;
-  const where = schoolId ? { schoolId } : {};
+  const q = z.string().trim().max(100).optional().parse(req.query.q);
+  const classId = z.string().trim().optional().parse(req.query.classId);
+  const where: any = schoolId ? { schoolId } : {};
+  if (classId) where.classId = classId;
+  if (q) {
+    where.OR = [
+      { user: { is: { fullName: { contains: q, mode: "insensitive" } } } },
+      { user: { is: { email: { contains: q, mode: "insensitive" } } } },
+      { rollNumber: { contains: q, mode: "insensitive" } },
+      { studentCode: { contains: q, mode: "insensitive" } },
+      { nationalId: { contains: q } },
+    ];
+  }
 
   const [data, total] = await Promise.all([
     prisma.student.findMany({
       where,
-      skip: (page - 1) * limit,
-      take: limit,
+      skip: pagination.skip,
+      take: pagination.limit,
       include: { user: true, class: true, fromApplication: true },
-      orderBy: { user: { fullName: "asc" } }
+      orderBy: [{ user: { fullName: "asc" } }, { id: "asc" }]
     }),
     prisma.student.count({ where })
   ]);
   
-  res.json({ success: true, data, meta: { page, limit, total } });
+  res.json({ success: true, data, meta: paginationMeta(pagination, total) });
+});
+
+export const getStudentStats = asyncHandler(async (req: Request, res: Response) => {
+  const where = req.schoolId ? { schoolId: req.schoolId } : {};
+  const [statuses, assignedClasses] = await Promise.all([
+    prisma.student.groupBy({ by: ["status"], where, _count: { _all: true } }),
+    prisma.student.groupBy({ by: ["classId"], where: { ...where, classId: { not: null } }, _count: { _all: true } }),
+  ]);
+  const total = statuses.reduce((sum, row) => sum + row._count._all, 0);
+  const active = statuses.find((row) => row.status === "ACTIVE")?._count._all ?? 0;
+  res.json({ success: true, data: { total, active, classes: assignedClasses.length } });
 });
 
 export const getStudentById = asyncHandler(async (req: Request, res: Response) => {
@@ -132,13 +151,11 @@ export const createStudent = asyncHandler(async (req: Request, res: Response) =>
     }
   });
 
+  clearDashboardCache(schoolId);
   // Emit real-time event to the school's room
   const io = getIO();
   io.to(`school:${schoolId}`).emit("student:created", student);
   io.to(`school:${schoolId}`).emit("dashboard:update");
-  
-  // Clear dashboard cache to show new student immediately
-  clearDashboardCache(schoolId);
   
   res.status(201).json({ success: true, data: student });
 });
@@ -209,6 +226,7 @@ export const updateStudent = asyncHandler(async (req: Request, res: Response) =>
 
     // Emit real-time WebSocket events so mobile app and other dashboard sessions receive the update instantly!
     if (student.schoolId) {
+      clearDashboardCache(student.schoolId);
       const io = getIO();
       io.to(`school:${student.schoolId}`).emit("student:updated", student);
       io.to(`school:${student.schoolId}`).emit("dashboard:update");
@@ -285,6 +303,10 @@ export const deleteStudent = asyncHandler(async (req: Request, res: Response) =>
     await handleParentArchive(student.motherId);
   });
 
+  clearDashboardCache(schoolId);
+  const io = getIO();
+  io.to(`school:${schoolId}`).emit("student:deleted", { id: student.id });
+  io.to(`school:${schoolId}`).emit("dashboard:update");
   res.json({ success: true, message: "Student and related data have been archived and removed from active records." });
 });
 
@@ -371,6 +393,7 @@ export const updateMobileStudentGameState = asyncHandler(async (req: Request, re
 
   // Emit real-time WebSocket events to school members to sync points instantly!
   if (student.schoolId) {
+    clearDashboardCache(student.schoolId);
     const io = getIO();
     io.to(`school:${student.schoolId}`).emit("student:updated", student);
     io.to(`school:${student.schoolId}`).emit("dashboard:update");

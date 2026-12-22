@@ -7,11 +7,14 @@ import { ValidationError, NotFoundError, ConflictError } from "../utils/AppError
 import { getSessionsForTeacher, revokeSessionForTeacher, revokeAllSessionsForTeacher } from "../utils/sessionStore";
 import { getIO } from "../config/websocket";
 import crypto from "crypto";
+import { paginationMeta, parsePagination } from "../utils/pagination";
+import { clearDashboardCache } from "./dashboard.controller";
 
 export const getTeachers = asyncHandler(async (req: Request, res: Response) => {
   const schoolId = req.schoolId;
+  const pagination = parsePagination(req.query.page, req.query.limit);
   const where = schoolId ? { schoolId } : {};
-  const teachers = await prisma.teacher.findMany({
+  const options = {
     where,
     include: {
       user: true,
@@ -23,8 +26,13 @@ export const getTeachers = asyncHandler(async (req: Request, res: Response) => {
         }
       }
     },
-    orderBy: { user: { fullName: "asc" } }
-  });
+    orderBy: [{ user: { fullName: "asc" as const } }, { id: "asc" as const }],
+    ...(pagination ? { skip: pagination.skip, take: pagination.limit } : {}),
+  };
+  const [teachers, total] = await Promise.all([
+    prisma.teacher.findMany(options),
+    pagination ? prisma.teacher.count({ where }) : Promise.resolve(null),
+  ]);
 
   // 1. Check if any teacher is missing app credentials, and generate them
   const teachersWithoutCreds = teachers.filter(t => !t.credentials || t.credentials.length === 0);
@@ -94,7 +102,7 @@ export const getTeachers = asyncHandler(async (req: Request, res: Response) => {
     }
   }
 
-  res.json({ success: true, data: teachers });
+  res.json({ success: true, data: teachers, ...(pagination ? { meta: paginationMeta(pagination, total ?? 0) } : {}) });
 });
 
 const generateTeacherCode = async () => {
@@ -257,6 +265,7 @@ export const createTeacher = asyncHandler(async (req: Request, res: Response) =>
   });
 
   const io = getIO();
+  clearDashboardCache(schoolId);
   io.to(`school:${schoolId}`).emit("teacher:created", teacher);
   io.to(`school:${schoolId}`).emit("dashboard:update");
 
@@ -353,7 +362,9 @@ export const updateTeacher = asyncHandler(async (req: Request, res: Response) =>
   });
 
   const io = getIO();
+  clearDashboardCache(schoolId);
   io.to(`school:${schoolId}`).emit("teacher:updated", updatedTeacher);
+  io.to(`school:${schoolId}`).emit("dashboard:update");
 
   res.json({ success: true, data: updatedTeacher });
 });
@@ -369,6 +380,7 @@ export const deleteTeacher = asyncHandler(async (req: Request, res: Response) =>
   await prisma.user.delete({ where: { id: teacher.userId } });
 
   const io = getIO();
+  clearDashboardCache(schoolId);
   io.to(`school:${schoolId}`).emit("teacher:deleted", id);
   io.to(`school:${schoolId}`).emit("dashboard:update");
 
@@ -560,6 +572,7 @@ export const assignTeacher = asyncHandler(async (req: Request, res: Response) =>
     }
   });
 
+  clearDashboardCache(schoolId);
   getIO().to(`school:${schoolId}`).emit("teacher:assigned", assignment);
   res.status(201).json({ success: true, data: assignment });
 });
@@ -576,6 +589,7 @@ export const unassignTeacher = asyncHandler(async (req: Request, res: Response) 
   if (!assignment) throw new NotFoundError("Assignment");
 
   await prisma.teacherSubject.delete({ where: { id: assignmentId } });
+  clearDashboardCache(schoolId);
   getIO().to(`school:${schoolId}`).emit("teacher:unassigned", { teacherId, assignmentId });
   res.json({ success: true });
 });

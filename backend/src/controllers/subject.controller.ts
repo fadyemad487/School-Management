@@ -4,6 +4,7 @@ import { z } from "zod";
 import { asyncHandler } from "../utils/asyncHandler";
 import { ValidationError, NotFoundError } from "../utils/AppError";
 import { getIO } from "../config/websocket";
+import { clearDashboardCache } from "./dashboard.controller";
 
 function requireSid(req: Request): string {
   if (!req.schoolId) throw new ValidationError("School context required");
@@ -37,6 +38,7 @@ export const createSubject = asyncHandler(async (req: Request, res: Response) =>
     }
   });
 
+  clearDashboardCache(schoolId);
   getIO().to(`school:${schoolId}`).emit("subject:created", subject);
   res.status(201).json({ success: true, data: subject });
 });
@@ -49,6 +51,7 @@ export const deleteSubject = asyncHandler(async (req: Request, res: Response) =>
   if (!existing) throw new NotFoundError("Subject not found");
 
   await prisma.subject.delete({ where: { id: id as string } });
+  clearDashboardCache(schoolId);
   getIO().to(`school:${schoolId}`).emit("subject:deleted", { id });
   res.json({ success: true, message: "Deleted" });
 });
@@ -73,6 +76,7 @@ export const bulkCreateSubjects = asyncHandler(async (req: Request, res: Respons
     skipDuplicates: true
   });
 
+  clearDashboardCache(schoolId);
   getIO().to(`school:${schoolId}`).emit("subjects:bulk_created", { count: created.count });
   res.status(201).json({ success: true, count: created.count });
 });

@@ -40,10 +40,10 @@ export default function SchedulesPage() {
   const { data: eventsData, isFetching } = useQuery({
     queryKey: ["schedules", viewDate.getMonth(), viewDate.getFullYear()],
     queryFn: async () => (await api.get(`/schedules?month=${viewDate.getMonth()}&year=${viewDate.getFullYear()}`)).data.data,
-    staleTime: 0,
+    staleTime: 30_000,
     refetchOnMount: true,
-    refetchOnWindowFocus: true,
-    refetchInterval: 5000,
+    refetchOnWindowFocus: false,
+    refetchInterval: 60_000,
   });
   const events = Array.isArray(eventsData) ? eventsData : [];
 

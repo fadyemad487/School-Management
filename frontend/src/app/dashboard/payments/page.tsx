@@ -17,6 +17,9 @@ import {
 import { api } from "@/lib/api";
 import { useTranslation } from "@/lib/i18n";
 import { DashboardOverview } from "@/types/overview";
+import { PaginationControls } from "@/components/shared/PaginationControls";
+import { StudentLookupField } from "@/components/dashboard/StudentLookupField";
+import { useDebouncedValue } from "@/lib/useDebouncedValue";
 import styles from "./PaymentsPage.module.css";
 
 type Tab = "history" | "settings";
@@ -26,6 +29,8 @@ export default function PaymentsPage() {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<Tab>("history");
   const [search, setSearch] = useState("");
+  const [paymentPage, setPaymentPage] = useState(1);
+  const searchQuery = useDebouncedValue(search.trim(), 250);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isRuleModalOpen, setIsRuleModalOpen] = useState(false);
 
@@ -42,11 +47,11 @@ export default function PaymentsPage() {
   const [ruleData, setRuleData] = useState(initialRuleData);
 
   // 1. Fetch real payments
-  const { data: paymentsData, isLoading: paymentsLoading } = useQuery({
-    queryKey: ["payments"],
-    queryFn: async () => (await api.get("/payments")).data.data,
-    staleTime: 0,
-    refetchOnMount: "always",
+  const { data: paymentsResponse, isLoading: paymentsLoading } = useQuery({
+    queryKey: ["payments", paymentPage, searchQuery],
+    queryFn: async () => (await api.get("/payments", { params: { page: paymentPage, limit: 25, q: searchQuery || undefined } })).data,
+    staleTime: 30_000,
+    refetchOnMount: true,
   });
 
   // 2. Fetch Fee Structures
@@ -56,10 +61,6 @@ export default function PaymentsPage() {
   });
 
   // 3. Fetch Students & Grades for dropdowns
-  const { data: studentsData } = useQuery({
-    queryKey: ["students"],
-    queryFn: async () => (await api.get("/students")).data.data,
-  });
   const { data: gradesData } = useQuery({
     queryKey: ["grades"],
     queryFn: async () => (await api.get("/academic/grades")).data.data,
@@ -96,15 +97,11 @@ export default function PaymentsPage() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["fee-structures"] }),
   });
 
-  const payments = useMemo(() => (Array.isArray(paymentsData) ? paymentsData : []), [paymentsData]);
+  const payments = useMemo(() => (Array.isArray(paymentsResponse?.data) ? paymentsResponse.data : []), [paymentsResponse]);
   const rules = useMemo(() => (Array.isArray(rulesData) ? rulesData : []), [rulesData]);
-  const students = useMemo(() => (Array.isArray(studentsData) ? studentsData : []), [studentsData]);
   const grades = useMemo(() => (Array.isArray(gradesData) ? gradesData : []), [gradesData]);
 
-  const filteredPayments = useMemo(() => {
-    if (!search) return payments;
-    return payments.filter((p: any) => p.student?.user?.fullName?.toLowerCase().includes(search.toLowerCase()));
-  }, [payments, search]);
+  const filteredPayments = payments;
 
   const stats = [
     { label: isAr ? "إجمالي التحصيل" : "Total Collected", value: `EGP ${ov?.totalRevenue?.toLocaleString() ?? "0"}`, icon: CheckCircle, accent: "#10b981" },
@@ -113,8 +110,22 @@ export default function PaymentsPage() {
     { label: isAr ? "نسبة التحصيل" : "Collection Rate", value: "84%", icon: ArrowUpRight, accent: "#8b5cf6" }
   ];
 
-  const handleExport = () => {
-    if (filteredPayments.length === 0) return;
+  const handleExport = async () => {
+    let exportPayments: any[] = [];
+    try {
+      let exportPage = 1;
+      let totalPages = 1;
+      do {
+        const response = await api.get("/payments", { params: { page: exportPage, limit: 100, q: searchQuery || undefined } });
+        exportPayments = exportPayments.concat(response.data.data || []);
+        totalPages = response.data.meta?.totalPages || 1;
+        exportPage += 1;
+      } while (exportPage <= totalPages);
+    } catch {
+      alert(isAr ? "تعذر تحميل بيانات التصدير." : "Could not load payment records for export.");
+      return;
+    }
+    if (exportPayments.length === 0) return;
 
     const headers = [
       isAr ? "الطالب" : "Student",
@@ -124,7 +135,7 @@ export default function PaymentsPage() {
       isAr ? "الحالة" : "Status"
     ];
 
-    const rows = filteredPayments.map((p: any) => [
+    const rows = exportPayments.map((p: any) => [
       p.student?.user?.fullName || "",
       p.feeType || "",
       p.amount || 0,
@@ -318,7 +329,7 @@ export default function PaymentsPage() {
 
           <section className={styles.tableSection}>
             <div className={styles.tableHeader}>
-              <div className={styles.searchBox}><Search className={styles.searchIcon} size={18} /><input type="text" placeholder={isAr ? "البحث باسم الطالب..." : "Search..."} value={search} onChange={e => setSearch(e.target.value)} /></div>
+              <div className={styles.searchBox}><Search className={styles.searchIcon} size={18} /><input type="text" placeholder={isAr ? "البحث باسم الطالب..." : "Search..."} value={search} onChange={e => { setSearch(e.target.value); setPaymentPage(1); }} /></div>
               <button className={styles.btnSecondary} onClick={handleExport}><Download size={16} /> {isAr ? "تصدير" : "Export"}</button>
             </div>
             <div className={styles.tableContainer}>
@@ -349,6 +360,8 @@ export default function PaymentsPage() {
                 </tbody>
               </table>
             </div>
+            {paymentsLoading && payments.length === 0 && <div style={{ padding: 16, textAlign: "center", color: "#64748b" }}>{isAr ? "جاري تحميل المدفوعات..." : "Loading payments..."}</div>}
+            <PaginationControls page={paymentPage} limit={paymentsResponse?.meta?.limit || 25} total={paymentsResponse?.meta?.total || 0} isAr={isAr} onPageChange={setPaymentPage} />
           </section>
         </>
       ) : (
@@ -417,10 +430,7 @@ export default function PaymentsPage() {
               </div>
               <div className={styles.formGroup} style={{ marginTop: 20 }}>
                 <label>{isAr ? "أو تخصيص لطالب محدد (مصاريف خاصة)" : "OR Assign to Specific Student (Custom Fee)"}</label>
-                <select value={ruleData.studentId} onChange={e => setRuleData({ ...ruleData, studentId: e.target.value, gradeId: "" })}>
-                  <option value="">{isAr ? "لا يوجد (استخدم المرحلة/عام)" : "None (Use Grade/Global)"}</option>
-                  {students.map((s: any) => <option key={s.id} value={s.id}>{s.user?.fullName}</option>)}
-                </select>
+                <StudentLookupField value={ruleData.studentId} onChange={studentId => setRuleData({ ...ruleData, studentId, gradeId: "" })} placeholder={isAr ? "اختياري: ابحث عن طالب" : "Optional: search for a student"} isAr={isAr} />
               </div>
               <button type="submit" className={styles.btnPrimary} style={{ width: '100%', marginTop: 32, justifyContent: 'center' }} disabled={createRuleMutation.isPending}>
                 {createRuleMutation.isPending ? (isAr ? "جاري الحفظ..." : "Saving...") : (isAr ? "حفظ القاعدة" : "Save Rule")}
@@ -439,10 +449,7 @@ export default function PaymentsPage() {
               <div className={styles.formGrid}>
                 <div className={styles.formGroup}>
                   <label>{isAr ? "الطالب" : "Student"}</label>
-                  <select required value={formData.studentId} onChange={e => setFormData({ ...formData, studentId: e.target.value })}>
-                    <option value="">{isAr ? "اختر..." : "Select..."}</option>
-                    {students.map((s: any) => <option key={s.id} value={s.id}>{s.user?.fullName}</option>)}
-                  </select>
+                  <StudentLookupField value={formData.studentId} onChange={studentId => setFormData({ ...formData, studentId })} placeholder={isAr ? "ابحث باسم الطالب أو الكود" : "Search by student name or ID"} isAr={isAr} required />
                 </div>
                 <div className={styles.formGroup}>
                   <label>{isAr ? "المبلغ" : "Amount"}</label>

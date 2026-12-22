@@ -4,6 +4,7 @@ import { z } from "zod";
 import { asyncHandler } from "../utils/asyncHandler";
 import { ValidationError } from "../utils/AppError";
 import { getIO } from "../config/websocket";
+import { clearDashboardCache } from "./dashboard.controller";
 
 export const getAnnouncements = asyncHandler(async (req: Request, res: Response) => {
   const schoolId = req.schoolId;
@@ -31,6 +32,7 @@ export const createAnnouncement = asyncHandler(async (req: Request, res: Respons
     data: { ...payload, schoolId }
   });
 
+  clearDashboardCache(schoolId);
   const io = getIO();
   io.to(`school:${schoolId}`).emit("announcement:created", data);
 
@@ -53,6 +55,7 @@ export const deleteAnnouncement = asyncHandler(async (req: Request, res: Respons
     where: { id }
   });
 
+  clearDashboardCache(schoolId);
   const io = getIO();
   io.to(`school:${schoolId}`).emit("announcement:deleted", id);
 

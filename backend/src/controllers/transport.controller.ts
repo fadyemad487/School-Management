@@ -6,6 +6,7 @@ import { asyncHandler } from "../utils/asyncHandler";
 import { ValidationError, NotFoundError } from "../utils/AppError";
 import { requireSid } from "../utils/tenant";
 import { getIO } from "../config/websocket";
+import { clearDashboardCache } from "./dashboard.controller";
 
 export const getBuses = asyncHandler(async (req: Request, res: Response) => {
   const schoolId = requireSid(req);
@@ -142,6 +143,8 @@ export const upsertBus = asyncHandler(async (req: Request, res: Response) => {
     return bus;
   });
 
+  clearDashboardCache(schoolId);
+  getIO().to(`school:${schoolId}`).emit(id ? "bus:updated" : "bus:created", result);
   res.json({ success: true, data: result });
 });
 
@@ -219,6 +222,7 @@ export const deleteBus = asyncHandler(async (req: Request, res: Response) => {
   await prisma.bus.delete({ where: { id } });
 
   const io = getIO();
+  clearDashboardCache(schoolId);
   io.to(`school:${schoolId}`).emit("bus:deleted", id);
   io.to(`school:${schoolId}`).emit("dashboard:update");
 
@@ -303,6 +307,8 @@ export const assignStudentsToBus = asyncHandler(async (req: Request, res: Respon
   });
 
   const io = getIO();
+  clearDashboardCache(schoolId);
+  io.to(`school:${schoolId}`).emit("bus:students_updated", { busId: id, count: payload.studentIds.length });
   io.to(`school:${schoolId}`).emit("dashboard:update");
 
   res.json({ success: true, message: "Students assigned to bus successfully" });

@@ -5,6 +5,7 @@ import { asyncHandler } from "../utils/asyncHandler";
 import { NotFoundError } from "../utils/AppError";
 import { requireSid } from "../utils/tenant";
 import { getIO } from "../config/websocket";
+import { clearDashboardCache } from "./dashboard.controller";
 import { createNotification } from "./notification.controller";
 
 export const listHomework = asyncHandler(async (req: Request, res: Response) => {
@@ -114,6 +115,7 @@ export const createHomework = asyncHandler(async (req: Request, res: Response) =
     });
   }
 
+  clearDashboardCache(schoolId);
   getIO().to(`school:${schoolId}`).emit("homework:created", data);
   res.status(201).json({ success: true, data });
 });
@@ -150,6 +152,7 @@ export const updateHomework = asyncHandler(async (req: Request, res: Response) =
     include: { class: true, subject: true, teacher: { include: { user: true } } },
   });
 
+  clearDashboardCache(schoolId);
   getIO().to(`school:${schoolId}`).emit("homework:updated", data);
   res.json({ success: true, data });
 });
@@ -162,6 +165,7 @@ export const deleteHomework = asyncHandler(async (req: Request, res: Response) =
   if (!existing) throw new NotFoundError("Homework");
 
   await prisma.homework.delete({ where: { id: id as string } });
+  clearDashboardCache(schoolId);
   getIO().to(`school:${schoolId}`).emit("homework:deleted", { id });
   res.json({ success: true });
 });

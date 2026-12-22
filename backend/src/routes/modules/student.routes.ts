@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { 
   getStudents, 
+  getStudentStats,
   createStudent, 
   updateStudent, 
   deleteStudent, 
@@ -23,6 +24,7 @@ router.post("/mobile/game-state", requireMobileAuth, updateMobileStudentGameStat
 router.post("/mobile/ai-chat", requireMobileAuth, studentMobileAiChat);
 
 // Dashboard administrative routes
+router.get("/stats", requireAuth, tenantScope, getStudentStats);
 router.get("/", requireAuth, tenantScope, getStudents);
 router.post("/", requireAuth, tenantScope, roleGuard([Role.ADMIN, Role.SCHOOL_ADMIN, Role.SUPER_ADMIN]), createStudent);
 router.get("/:id", requireAuth, tenantScope, getStudentById);

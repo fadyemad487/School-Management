@@ -5,6 +5,7 @@ import { asyncHandler } from "../utils/asyncHandler";
 import { ValidationError } from "../utils/AppError";
 import { getIO } from "../config/websocket";
 import { LeaveStatus } from "@prisma/client";
+import { clearDashboardCache } from "./dashboard.controller";
 
 export const getLeaveRequests = asyncHandler(async (req: Request, res: Response) => {
   const schoolId = req.schoolId;
@@ -55,6 +56,7 @@ export const updateLeaveStatus = asyncHandler(async (req: Request, res: Response
   });
 
   // Emit websocket event for real-time dashboard updates
+  clearDashboardCache(schoolId);
   const io = getIO();
   io.to(`school:${schoolId}`).emit("leave:updated", data);
   io.to(`school:${schoolId}`).emit("dashboard:update");
@@ -91,6 +93,7 @@ export const createLeaveRequest = asyncHandler(async (req: Request, res: Respons
     }
   });
 
+  clearDashboardCache(schoolId);
   const io = getIO();
   io.to(`school:${schoolId}`).emit("leave:created", data);
   io.to(`school:${schoolId}`).emit("dashboard:update");

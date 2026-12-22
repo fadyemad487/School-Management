@@ -5,18 +5,38 @@ import { z } from "zod";
 import { asyncHandler } from "../utils/asyncHandler";
 import { ValidationError, NotFoundError } from "../utils/AppError";
 import { requireSid } from "../utils/tenant";
+import { paginationMeta, parsePagination } from "../utils/pagination";
+import { getIO } from "../config/websocket";
+import { clearDashboardCache } from "./dashboard.controller";
+
+function publishInvoiceChange(schoolId: string, event: "invoice:created" | "invoice:updated" | "invoice:deleted", payload: unknown) {
+  clearDashboardCache(schoolId);
+  const io = getIO();
+  io.to(`school:${schoolId}`).emit(event, payload);
+  io.to(`school:${schoolId}`).emit("dashboard:update");
+}
 
 /** GET /api/invoices — List all invoices for the school */
 export const getInvoices = asyncHandler(async (req: Request, res: Response) => {
   const schoolId = requireSid(req);
-  const { status, studentId, gradeId } = req.query;
+  const { status, studentId, gradeId, q } = req.query;
+  const pagination = parsePagination(req.query.page, req.query.limit);
 
   const where: any = { schoolId: schoolId as string };
   if (status && typeof status === "string") where.status = status;
   if (studentId && typeof studentId === "string") where.studentId = studentId;
-  if (gradeId && typeof gradeId === "string") where.student = { gradeId };
+  const studentFilter: any = {};
+  if (gradeId && typeof gradeId === "string") studentFilter.gradeId = gradeId;
+  if (q && typeof q === "string" && q.trim()) {
+    where.OR = [
+      { notes: { contains: q.trim(), mode: "insensitive" } },
+      { student: { is: { user: { is: { fullName: { contains: q.trim(), mode: "insensitive" } } } } } },
+      { student: { is: { studentCode: { contains: q.trim(), mode: "insensitive" } } } },
+    ];
+  }
+  if (Object.keys(studentFilter).length) where.student = { is: studentFilter };
 
-  const data = await prisma.invoice.findMany({
+  const options = {
     where,
     include: {
       student: { 
@@ -31,10 +51,37 @@ export const getInvoices = asyncHandler(async (req: Request, res: Response) => {
       },
       payments: true
     },
-    orderBy: { createdAt: "desc" }
-  });
+    orderBy: [{ createdAt: "desc" as const }, { id: "desc" as const }],
+    ...(pagination ? { skip: pagination.skip, take: pagination.limit } : {}),
+  };
+  const [data, total] = await Promise.all([
+    prisma.invoice.findMany(options),
+    pagination ? prisma.invoice.count({ where }) : Promise.resolve(null),
+  ]);
 
-  res.json({ success: true, data });
+  res.json({ success: true, data, ...(pagination ? { meta: paginationMeta(pagination, total ?? 0) } : {}) });
+});
+
+export const getInvoiceStats = asyncHandler(async (req: Request, res: Response) => {
+  const schoolId = requireSid(req);
+  const fromValue = req.query.from;
+  const from = typeof fromValue === "string" ? new Date(fromValue) : new Date(new Date().setHours(0, 0, 0, 0));
+  if (Number.isNaN(from.getTime())) throw new ValidationError("Invalid invoice statistics date.");
+
+  const [totals, unpaidCount, collectedToday] = await Promise.all([
+    prisma.invoice.aggregate({ where: { schoolId }, _sum: { remaining: true } }),
+    prisma.invoice.count({ where: { schoolId, status: { in: ["UNPAID", "PARTIAL"] } } }),
+    prisma.invoice.aggregate({ where: { schoolId, updatedAt: { gte: from } }, _sum: { paid: true } }),
+  ]);
+
+  res.json({
+    success: true,
+    data: {
+      totalReceivable: Number(totals._sum.remaining || 0),
+      unpaidCount,
+      collectedToday: Number(collectedToday._sum.paid || 0),
+    },
+  });
 });
 
 /** POST /api/invoices — Create a single invoice */
@@ -85,6 +132,7 @@ export const createInvoice = asyncHandler(async (req: Request, res: Response) =>
     }
   }
 
+  publishInvoiceChange(schoolId, "invoice:created", data);
   res.status(201).json({ success: true, data });
 });
 
@@ -128,6 +176,7 @@ export const createBulkInvoices = asyncHandler(async (req: Request, res: Respons
     )
   );
 
+  publishInvoiceChange(schoolId, "invoice:created", { count: invoices.length });
   res.status(201).json({ success: true, count: invoices.length });
 });
 
@@ -218,6 +267,7 @@ export const payInvoice = asyncHandler(async (req: Request, res: Response) => {
     }
   }
 
+  publishInvoiceChange(schoolId, "invoice:updated", { id: invoice.id });
   res.json({ success: true, payment, invoiceStatus: newStatus });
 });
 
@@ -236,6 +286,7 @@ export const deleteInvoice = asyncHandler(async (req: Request, res: Response) =>
     where: { id: invoice.id }
   });
 
+  publishInvoiceChange(schoolId, "invoice:deleted", { id: invoice.id });
   res.json({ success: true, message: "Invoice deleted successfully" });
 });
 
@@ -282,6 +333,7 @@ export const applyDiscount = asyncHandler(async (req: Request, res: Response) =>
     }
   });
 
+  publishInvoiceChange(schoolId, "invoice:updated", { id: updated.id });
   res.json({ success: true, data: updated });
 });
 
@@ -323,6 +375,7 @@ export const toggleInvoiceAccess = asyncHandler(async (req: Request, res: Respon
 
   console.log(`Updated Access: ${isActive}. Students: ${studentResult.count}, Parents: ${parentResult.count}`);
 
+  publishInvoiceChange(schoolId, "invoice:updated", { id: invoice.id });
   res.json({ 
     success: true, 
     message: `Account access ${isActive ? 'enabled' : 'disabled'} for student and linked parents.`,
@@ -352,6 +405,7 @@ export const updateInvoiceDeadline = asyncHandler(async (req: Request, res: Resp
     data: { dueDate: new Date(dueDate) }
   });
 
+  publishInvoiceChange(schoolId, "invoice:updated", { id: updated.id });
   res.json({ success: true, data: updated });
 });
 

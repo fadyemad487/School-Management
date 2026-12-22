@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
 import { z } from "zod";
+import { getIO } from "../config/websocket";
+import { clearDashboardCache } from "./dashboard.controller";
 
 const eventSchema = z.object({
   title: z.string().min(1),
@@ -41,6 +43,10 @@ export async function createEvent(req: Request, res: Response) {
       }
     });
 
+    const io = getIO();
+    if (req.schoolId) clearDashboardCache(req.schoolId);
+    io.to(`school:${req.schoolId}`).emit("schedule:created", event);
+    io.to(`school:${req.schoolId}`).emit("dashboard:update");
     res.json({ success: true, data: event });
   } catch (err: any) {
     res.status(400).json({ success: false, message: err.message });
@@ -50,9 +56,15 @@ export async function createEvent(req: Request, res: Response) {
 export async function deleteEvent(req: Request, res: Response) {
   try {
     const id = req.params.id as string;
-    await prisma.calendarEvent.deleteMany({
+    const result = await prisma.calendarEvent.deleteMany({
       where: { id, schoolId: req.schoolId || undefined }
     });
+    if (result.count > 0) {
+      const io = getIO();
+      if (req.schoolId) clearDashboardCache(req.schoolId);
+      io.to(`school:${req.schoolId}`).emit("schedule:deleted", { id });
+      io.to(`school:${req.schoolId}`).emit("dashboard:update");
+    }
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });

@@ -1,7 +1,35 @@
 import { Request, Response } from "express";
+import { Prisma } from "@prisma/client";
 import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
 import { overviewKey, readOverview, writeOverview, refreshOverviewOnce, loadOverviewOnce, invalidateOverview } from "../utils/overviewCache";
+
+type InvoiceBucket = { start: Date; end: Date };
+
+async function aggregateInvoiceBuckets(schoolId: string | undefined, buckets: InvoiceBucket[]) {
+  if (buckets.length === 0) return [];
+  const values = buckets.map((bucket, index) => Prisma.sql`(${index}, ${bucket.start}, ${bucket.end})`);
+  const schoolFilter = schoolId ? Prisma.sql`AND invoice."schoolId" = ${schoolId}` : Prisma.empty;
+  const rows = await prisma.$queryRaw<Array<{ bucket_index: number; total: Prisma.Decimal | number; collected: Prisma.Decimal | number }>>(
+    Prisma.sql`
+      SELECT bucket.bucket_index,
+        COALESCE(SUM(invoice."totalAmount"), 0) AS total,
+        COALESCE(SUM(invoice."paid"), 0) AS collected
+      FROM (VALUES ${Prisma.join(values)}) AS bucket(bucket_index, starts_at, ends_at)
+      LEFT JOIN "Invoice" AS invoice
+        ON invoice."createdAt" >= bucket.starts_at
+        AND invoice."createdAt" < bucket.ends_at
+        ${schoolFilter}
+      GROUP BY bucket.bucket_index
+      ORDER BY bucket.bucket_index
+    `
+  );
+  return rows.map((row) => ({ total: Number(row.total), collected: Number(row.collected) }));
+}
+
+function sumPaymentRows(rows: Array<{ _sum: { amount: Prisma.Decimal | null }; _count: { id: number } }>) {
+  return rows.reduce((sum, row) => sum + Number(row._sum.amount || 0), 0);
+}
 
 async function buildOverviewCharts(req: Request, period: string) {
   const where = req.schoolId ? { schoolId: req.schoolId } : {};
@@ -29,9 +57,9 @@ async function buildOverviewCharts(req: Request, period: string) {
     prisma.attendance.groupBy({ by: ["classId", "status"], where: { ...where, date: { gte: new Date(now.getTime() - 30 * 86400000) } }, _count: { _all: true } }),
     prisma.schoolClass.findMany({ where, select: { id: true, name: true, section: true } }),
     prisma.payment.findMany({ where, take: 200, orderBy: { createdAt: "desc" }, select: { paidAt: true, createdAt: true, amount: true } }),
-    Promise.all(buckets.map(b => prisma.invoice.aggregate({ where: { ...where, createdAt: { gte: b.start, lt: b.end } }, _sum: { totalAmount: true, paid: true } }))),
+    aggregateInvoiceBuckets(req.schoolId, buckets),
   ]);
-  totals.forEach((t, i) => { buckets[i].total = Number(t._sum.totalAmount || 0); buckets[i].collected = Number(t._sum.paid || 0); });
+  totals.forEach((t, i) => { buckets[i].total = t.total; buckets[i].collected = t.collected; });
   const revenue = new Map<string, number>();
   for (const p of payments) {
     const d = p.paidAt || p.createdAt;
@@ -67,78 +95,77 @@ async function buildOverview(req: Request, includeCharts = true) {
 
     const where: any = schoolId ? { schoolId } : {};
 
-    // 1. Basic Stats with catch blocks
+    // Group rows by their status once instead of issuing a count query for each status.
     const [
-      students,
-      activeStudents,
+      studentStatuses,
       newStudentsThisMonth,
       newStudentsLastMonth,
-      teachers,
-      activeTeachers,
+      teacherStatuses,
       newTeachersThisMonth,
       newTeachersLastMonth,
-      drivers,
-      activeDrivers,
+      driverStatuses,
       newDriversThisMonth,
       newDriversLastMonth,
       subjects,
       activeSubjects,
       classes,
-      paymentsAgg,
+      paymentBreakdown,
       schools,
       attendanceCounts,
       pendingLeavesList,
       upcomingEventsList,
-      totalEarningsVal,
-      totalExpensesVal,
-      totalFinesVal,
-      unpaidCount,
+      expensesAggregate,
+      invoiceStatuses,
       unpaidRecent,
-      perfHigh,
-      perfMedium,
-      perfLow
     ] = await Promise.all([
-      prisma.student.count({ where }).catch(() => 0),
-      prisma.student.count({ where: { ...where, status: "ACTIVE" } }).catch(() => 0),
-      prisma.student.count({ where: { ...where, createdAt: { gte: todayStart } } }).catch(() => 0),
-      prisma.student.count({ where: { ...where, createdAt: { gte: lastMonth, lt: todayStart } } }).catch(() => 0),
-      
-      prisma.teacher.count({ where }).catch(() => 0),
-      prisma.teacher.count({ where: { ...where, status: "ACTIVE" } }).catch(() => 0),
-      prisma.teacher.count({ where: { ...where, createdAt: { gte: todayStart } } }).catch(() => 0),
-      prisma.teacher.count({ where: { ...where, createdAt: { gte: lastMonth, lt: todayStart } } }).catch(() => 0),
-
-      prisma.driver.count({ where }).catch(() => 0),
-      prisma.driver.count({ where: { ...where, status: "ACTIVE" } }).catch(() => 0),
-      prisma.driver.count({ where: { ...where, createdAt: { gte: todayStart } } }).catch(() => 0),
-      prisma.driver.count({ where: { ...where, createdAt: { gte: lastMonth, lt: todayStart } } }).catch(() => 0),
-
-      prisma.subject.count({ where }).catch(() => 0),
-      prisma.subject.count({ where: { ...where, teacherSubjects: { some: {} } } }).catch(() => 0),
-      prisma.schoolClass.count({ where }).catch(() => 0),
-      prisma.payment.aggregate({ where, _sum: { amount: true } }).catch(() => ({ _sum: { amount: 0 } })),
-      schoolId ? Promise.resolve(0) : prisma.school.count().catch(() => 0),
-
-      prisma.attendance.groupBy({ by: ["type", "status"], where: { ...where, date: { gte: todayStart } }, _count: { _all: true } }),
-
-      // Other lists
-      prisma.leaveRequest.findMany({ where: { ...where, status: "PENDING" }, include: { student: { include: { user: true } }, teacher: { include: { user: true } } }, take: 10, orderBy: { applyDate: "desc" } }).catch(() => []),
-      prisma.calendarEvent.findMany({ where: { ...where }, take: 3, orderBy: [{ year: "asc" }, { month: "asc" }, { day: "asc" }] }).catch(() => []),
-      
-      // Finance totals
-      prisma.payment.aggregate({ where: { ...where, status: "PAID" }, _sum: { amount: true } }).then(r => Number(r._sum.amount || 0)).catch(() => 0),
-      prisma.expense.aggregate({ where: { ...where }, _sum: { amount: true } }).then(r => Number(r._sum.amount || 0)).catch(() => 0),
-      prisma.payment.aggregate({ where: { ...where, status: "PAID", feeType: "FINE" }, _sum: { amount: true } }).then(r => Number(r._sum.amount || 0)).catch(() => 0),
-      
-      // Invoices
-      prisma.invoice.count({ where: { ...where, status: { in: ["UNPAID", "PARTIAL"] } } }).catch(() => 0),
-      prisma.invoice.findMany({ where: { ...where, status: { in: ["UNPAID", "PARTIAL"] } }, take: 4, distinct: ['studentId'], select: { student: { select: { id: true, photo: true, user: { select: { fullName: true } } } } } }).catch(() => []),
-      
-      // Performance
-      prisma.invoice.count({ where: { ...where, status: "PAID" } }).catch(() => 0),
-      prisma.invoice.count({ where: { ...where, status: "PARTIAL" } }).catch(() => 0),
-      prisma.invoice.count({ where: { ...where, status: "UNPAID" } }).catch(() => 0),
+      prisma.student.groupBy({ by: ["status"], where, _count: { _all: true } }),
+      prisma.student.count({ where: { ...where, createdAt: { gte: todayStart } } }),
+      prisma.student.count({ where: { ...where, createdAt: { gte: lastMonth, lt: todayStart } } }),
+      prisma.teacher.groupBy({ by: ["status"], where, _count: { _all: true } }),
+      prisma.teacher.count({ where: { ...where, createdAt: { gte: todayStart } } }),
+      prisma.teacher.count({ where: { ...where, createdAt: { gte: lastMonth, lt: todayStart } } }),
+      prisma.driver.groupBy({ by: ["status"], where, _count: { _all: true } }),
+      prisma.driver.count({ where: { ...where, createdAt: { gte: todayStart } } }),
+      prisma.driver.count({ where: { ...where, createdAt: { gte: lastMonth, lt: todayStart } } }),
+      prisma.subject.count({ where }),
+      prisma.subject.count({ where: { ...where, teacherSubjects: { some: {} } } }),
+      prisma.schoolClass.count({ where }),
+      prisma.payment.groupBy({ by: ["status", "feeType"], where, _sum: { amount: true }, _count: { id: true } }),
+      schoolId ? Promise.resolve(0) : prisma.school.count(),
+      prisma.attendance.groupBy({ by: ["type", "status"], where: { ...where, date: { gte: todayStart, lte: todayEnd } }, _count: { _all: true } }),
+      prisma.leaveRequest.findMany({ where: { ...where, status: "PENDING" }, include: { student: { include: { user: true } }, teacher: { include: { user: true } } }, take: 10, orderBy: { applyDate: "desc" } }),
+      prisma.calendarEvent.findMany({ where, take: 3, orderBy: [{ year: "asc" }, { month: "asc" }, { day: "asc" }] }),
+      prisma.expense.aggregate({ where, _sum: { amount: true } }),
+      prisma.invoice.groupBy({ by: ["status"], where, _count: { _all: true } }),
+      prisma.invoice.findMany({ where: { ...where, status: { in: ["UNPAID", "PARTIAL"] } }, take: 4, distinct: ["studentId"], select: { student: { select: { id: true, photo: true, user: { select: { fullName: true } } } } } }),
     ]);
+
+    const countByStatus = (rows: Array<{ status: string; _count: { _all: number } }>, status: string) =>
+      rows.find((row) => row.status === status)?._count._all || 0;
+    const totalByStatus = (rows: Array<{ _count: { _all: number } }>) =>
+      rows.reduce((sum, row) => sum + row._count._all, 0);
+    const sumForPayments = (predicate: (row: (typeof paymentBreakdown)[number]) => boolean) =>
+      sumPaymentRows(paymentBreakdown.filter(predicate));
+
+    const students = totalByStatus(studentStatuses);
+    const activeStudents = countByStatus(studentStatuses, "ACTIVE");
+    const teachers = totalByStatus(teacherStatuses);
+    const activeTeachers = countByStatus(teacherStatuses, "ACTIVE");
+    const drivers = totalByStatus(driverStatuses);
+    const activeDrivers = countByStatus(driverStatuses, "ACTIVE");
+    const paymentsAgg = { _sum: { amount: paymentBreakdown.reduce((sum, row) => sum + Number(row._sum.amount || 0), 0) } };
+    const totalEarningsVal = sumForPayments((row) => row.status === "PAID");
+    const totalFinesVal = sumForPayments((row) => row.status === "PAID" && row.feeType === "FINE");
+    const pendingPayments = {
+      _count: { id: paymentBreakdown.filter((row) => row.status === "PENDING").reduce((sum, row) => sum + row._count.id, 0) },
+      _sum: { amount: sumForPayments((row) => row.status === "PENDING") },
+    };
+    const invoiceCount = (status: string) => countByStatus(invoiceStatuses, status);
+    const unpaidCount = invoiceCount("UNPAID") + invoiceCount("PARTIAL");
+    const perfHigh = invoiceCount("PAID");
+    const perfMedium = invoiceCount("PARTIAL");
+    const perfLow = invoiceCount("UNPAID");
+    const totalExpensesVal = Number(expensesAggregate._sum.amount || 0);
 
     const attendanceCount = (type: string, status: string) => attendanceCounts.find(r => r.type === type && r.status === status)?._count._all || 0;
     const attStudPresent = attendanceCount("STUDENT", "PRESENT"), attStudAbsent = attendanceCount("STUDENT", "ABSENT"), attStudLate = attendanceCount("STUDENT", "LATE"), attStudEmerg = attendanceCount("STUDENT", "EMERGENCY");
@@ -155,8 +182,7 @@ async function buildOverview(req: Request, includeCharts = true) {
     const subjectChange = 0;
 
     // 2. Charts & Lists
-    const [attendanceToday, attendance30d, classesList, paymentsRecent, announcements, notifications] = await Promise.all([
-      prisma.attendance.groupBy({ by: ["status"], where: { ...where, date: { gte: todayStart, lte: todayEnd } }, _count: { _all: true } }),
+    const [attendance30d, classesList, paymentsRecent, announcements, notifications] = await Promise.all([
       includeCharts ? prisma.attendance.groupBy({ by: ["classId", "status"], where: { ...where, date: { gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } }, _count: { _all: true } }) : Promise.resolve([]),
       prisma.schoolClass.findMany({ where, select: { id: true, name: true, section: true, maxCapacity: true, roomNumber: true, floor: true, _count: { select: { students: true } } } }).catch(() => []),
       includeCharts ? prisma.payment.findMany({ where, take: 200, orderBy: { createdAt: "desc" }, select: { paidAt: true, createdAt: true, amount: true } }) : Promise.resolve([]),
@@ -169,8 +195,8 @@ async function buildOverview(req: Request, includeCharts = true) {
     ]);
 
     // 3. Process data
-    const totalAttendance = attendanceToday.reduce((sum, row) => sum + row._count._all, 0);
-    const presentCount = attendanceToday.find(row => row.status === "PRESENT")?._count._all || 0;
+    const totalAttendance = attendanceCounts.reduce((sum, row) => sum + row._count._all, 0);
+    const presentCount = attendanceCounts.filter((row) => row.status === "PRESENT").reduce((sum, row) => sum + row._count._all, 0);
     const attendanceRateToday = totalAttendance === 0 ? 0 : Math.round((presentCount / totalAttendance) * 100);
 
     const revenueByMonth = new Map<string, number>();
@@ -236,18 +262,18 @@ async function buildOverview(req: Request, includeCharts = true) {
         const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
         const name = d.toLocaleDateString('en-US', { month: 'short' });
         const start = new Date(d.getFullYear(), d.getMonth(), 1);
-        const end = new Date(d.getFullYear(), d.getMonth() + 1, 0, 23, 59, 59);
+        const end = new Date(d.getFullYear(), d.getMonth() + 1, 1);
         feesCollectionTrend.push({ key, name, total: 0, collected: 0, start, end });
       }
     }
 
     // Aggregate each displayed interval in the database without transferring invoices.
-    const invoiceTotals = includeCharts ? await Promise.all(feesCollectionTrend.map((bucket) =>
-      prisma.invoice.aggregate({ where: { ...where, createdAt: { gte: bucket.start, lte: bucket.end } }, _sum: { totalAmount: true, paid: true } })
-    )) : [];
+    const invoiceTotals = includeCharts
+      ? await aggregateInvoiceBuckets(schoolId, feesCollectionTrend)
+      : [];
     invoiceTotals.forEach((total, index) => {
-      feesCollectionTrend[index].total = Number(total._sum.totalAmount || 0);
-      feesCollectionTrend[index].collected = Number(total._sum.paid || 0);
+      feesCollectionTrend[index].total = total.total;
+      feesCollectionTrend[index].collected = total.collected;
     });
     
     const classSuccessVsFail = (classesList as any[]).map((c) => {
@@ -257,19 +283,10 @@ async function buildOverview(req: Request, includeCharts = true) {
       return { classId: c.id, label: `${c.name} ${c.section}`.trim(), passRate, failRate, samples: agg.total };
     });
 
-    const pendingPayments = await prisma.payment.aggregate({
-      where: { ...where, status: "PENDING" },
-      _count: { id: true },
-      _sum: { amount: true }
-    }).catch(() => ({ _count: { id: 0 }, _sum: { amount: 0 } }));
-
-    const homeworkSentToday = await prisma.homework.count({
-      where: { ...where, sentDate: { gte: todayStart, lte: todayEnd } }
-    }).catch(() => 0);
-
-    const activeBuses = await prisma.bus.count({
-      where: { ...where, status: "ACTIVE" }
-    }).catch(() => 0);
+    const [homeworkSentToday, activeBuses] = await Promise.all([
+      prisma.homework.count({ where: { ...where, sentDate: { gte: todayStart, lte: todayEnd } } }).catch(() => 0),
+      prisma.bus.count({ where: { ...where, status: "ACTIVE" } }).catch(() => 0),
+    ]);
 
     const resData = {
       totalStudents: students,

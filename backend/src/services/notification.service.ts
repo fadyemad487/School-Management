@@ -3,6 +3,25 @@ import { getIO } from "../config/websocket";
 import { NotificationType, NotificationChannel } from "@prisma/client";
 
 export class NotificationService {
+  static publishAbsenceAlerts(notifications: Array<{
+    id: string;
+    schoolId: string;
+    recipientId: string | null;
+    title: string;
+    message: string;
+    type: "ABSENCE";
+    channel: "SYSTEM";
+    sentAt: Date;
+  }>) {
+    const io = getIO();
+    for (const notification of notifications) {
+      if (notification.recipientId) {
+        io.to(`user:${notification.recipientId}`).emit("notification:new", notification);
+      }
+      io.to(`school:${notification.schoolId}`).emit("notification:system", notification);
+    }
+  }
+
   /**
    * Send an absence alert to the recipient (parent/student)
    */

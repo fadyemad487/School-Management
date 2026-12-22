@@ -345,100 +345,106 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     const socket = getSocket();
     if (!socket) return;
 
-    const handleRefresh = () => {
-      console.log("[WS] Real-time Live Refetch triggered - updating active views.");
-      queryClient.invalidateQueries();
+    const queryPrefixes = {
+      "announcement:created": [["announcements"], ["overview"]],
+      "announcement:deleted": [["announcements"], ["overview"]],
+      "notification:new": [["notifications"]],
+      "notification:system": [["notifications"]],
+      "settings:updated": [["school-settings"], ["reports-overview"]],
+      "school:updated": [["school-me"]],
+      "chat:message": [["conversations"], ["messages"]],
+      "message:new": [["conversations"], ["messages"]],
+      "conversation:updated": [["conversations"]],
+      "student:created": [["students"], ["student-stats"], ["student-lookup"], ["attendance-students"], ["attendance-stats"], ["transport-students"], ["overview"]],
+      "student:updated": [["students"], ["student-stats"], ["student-lookup"], ["attendance-students"], ["attendance-stats"], ["transport-students"], ["invoices"], ["payments"], ["overview"]],
+      "student:deleted": [["students"], ["student-stats"], ["student-lookup"], ["attendance-students"], ["attendance-stats"], ["transport-students"], ["invoices"], ["payments"], ["overview"]],
+      "subject:created": [["subjects"], ["timetable"], ["teacher-assignments"], ["overview"]],
+      "subject:deleted": [["subjects"], ["timetable"], ["teacher-assignments"], ["overview"]],
+      "subjects:bulk_created": [["subjects"], ["timetable"], ["teacher-assignments"], ["overview"]],
+      "homework:created": [["homework"], ["overview"]],
+      "homework:updated": [["homework"], ["overview"]],
+      "homework:deleted": [["homework"], ["overview"]],
+      "exam:created": [["exams"], ["school-results"], ["exam-all-results"], ["overview"]],
+      "exam:updated": [["exams"], ["school-results"], ["exam-all-results"], ["overview"]],
+      "exam:deleted": [["exams"], ["school-results"], ["exam-all-results"], ["overview"]],
+      "exam:results_published": [["exams"], ["school-results"], ["exam-all-results"], ["overview"]],
+      "teacher:created": [["teachers"], ["timetable"], ["teacher-assignments"], ["overview"]],
+      "teacher:updated": [["teachers"], ["timetable"], ["teacher-assignments"], ["overview"]],
+      "teacher:deleted": [["teachers"], ["timetable"], ["teacher-assignments"], ["overview"]],
+      "teacher:assigned": [["teachers"], ["teacher-assignments"], ["timetable"], ["overview"]],
+      "teacher:unassigned": [["teachers"], ["teacher-assignments"], ["timetable"], ["overview"]],
+      "class:created": [["classes"], ["students"], ["student-stats"], ["attendance-students"], ["attendance-stats"], ["overview"]],
+      "class:deleted": [["classes"], ["students"], ["student-stats"], ["attendance-students"], ["attendance-stats"], ["overview"]],
+      "attendance:bulk_marked": [["attendance"], ["attendance-stats"], ["overview"]],
+      "attendance:marked": [["attendance"], ["attendance-stats"], ["overview"]],
+      "payment:received": [["payments"], ["invoices"], ["invoice-stats"], ["overview"]],
+      "invoice:created": [["invoices"], ["invoice-stats"], ["overview"]],
+      "invoice:updated": [["invoices"], ["invoice-stats"], ["payments"], ["overview"]],
+      "invoice:deleted": [["invoices"], ["invoice-stats"], ["overview"]],
+      "leave:created": [["leaves-history"], ["overview"]],
+      "leave:updated": [["leaves-history"], ["overview"]],
+      "bus:attendance_updated": [["buses"], ["transport-students"], ["notifications"], ["overview"]],
+      "bus:students_updated": [["buses"], ["transport-students"], ["overview"]],
+      "bus:created": [["buses"], ["overview"]],
+      "bus:updated": [["buses"], ["overview"]],
+      "bus:deleted": [["buses"], ["routes"], ["transport-students"], ["overview"]],
+      "route:deleted": [["routes"], ["buses"], ["overview"]],
+      "schedule:created": [["schedules"], ["ovSchedules"], ["overview"]],
+      "schedule:deleted": [["schedules"], ["ovSchedules"], ["overview"]],
+      "admission:created": [["admissions"], ["admissions-stats"], ["overview"]],
+      "admission:updated": [["admissions"], ["admissions-stats"], ["overview"]],
+      "admission:converted": [["admissions"], ["admissions-stats"], ["students"], ["student-stats"], ["student-lookup"], ["attendance-students"], ["attendance-stats"], ["overview"]],
+      "admission:deleted": [["admissions"], ["admissions-stats"], ["overview"]],
+      "dashboard:update": [["overview"]],
+    } as const;
+
+    const pendingPrefixes = new Map<string, readonly unknown[]>();
+    const handlers = new Map<string, (...args: any[]) => void>();
+    let invalidationTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const queueInvalidation = (prefixes: readonly (readonly unknown[])[]) => {
+      for (const prefix of prefixes) pendingPrefixes.set(JSON.stringify(prefix), prefix);
+      if (invalidationTimer) return;
+      invalidationTimer = setTimeout(() => {
+        const queued = [...pendingPrefixes.values()];
+        pendingPrefixes.clear();
+        invalidationTimer = undefined;
+        for (const queryKey of queued) void queryClient.invalidateQueries({ queryKey });
+      }, 100);
     };
 
-    socket.on("settings:updated", () => {
-      queryClient.invalidateQueries({ queryKey: ["school-settings"] });
-      handleRefresh();
-    });
-
-    const invalidate = (key: string[]) => () => {
-      queryClient.invalidateQueries({ queryKey: key });
-      handleRefresh();
+    const subscribe = (event: string, listener: (...args: any[]) => void) => {
+      handlers.set(event, listener);
+      socket.on(event, listener);
     };
 
-    socket.on("announcement:created", handleRefresh);
-    socket.on("announcement:deleted", handleRefresh);
-    socket.on("notification:new", invalidate(["notifications"]));
-    socket.on("notification:system", invalidate(["notifications"]));
-    socket.on("settings:updated", invalidate(["reports-overview"]));
-    socket.on("school:updated", invalidate(["school-me"]));
-    socket.on("chat:message", invalidate(["conversations"]));
-    socket.on("student:updated", invalidate(["students"]));
-    
-    // Real-time synchronization listeners for 100% live application
-    socket.on("subject:created", handleRefresh);
-    socket.on("subject:deleted", handleRefresh);
-    socket.on("subjects:bulk_created", handleRefresh);
-    socket.on("homework:created", handleRefresh);
-    socket.on("homework:updated", handleRefresh);
-    socket.on("homework:deleted", handleRefresh);
-    socket.on("exam:created", handleRefresh);
-    socket.on("exam:updated", handleRefresh);
-    socket.on("exam:deleted", handleRefresh);
-    socket.on("teacher:created", handleRefresh);
-    socket.on("teacher:updated", handleRefresh);
-    socket.on("teacher:deleted", handleRefresh);
-    socket.on("class:created", handleRefresh);
-    socket.on("class:deleted", handleRefresh);
-    socket.on("attendance:bulk_marked", handleRefresh);
-    socket.on("attendance:marked", handleRefresh);
-    socket.on("payment:received", handleRefresh);
-    socket.on("leave:created", handleRefresh);
-    socket.on("leave:updated", handleRefresh);
-    socket.on("bus:attendance_updated", handleRefresh);
-    socket.on("bus:deleted", handleRefresh);
-    socket.on("route:deleted", handleRefresh);
-    
-    socket.on("dashboard:update", handleRefresh);
+    for (const [event, prefixes] of Object.entries(queryPrefixes)) {
+      subscribe(event, () => queueInvalidation(prefixes));
+    }
 
-    socket.on("database:updated", (payload: any) => {
-      console.log("[WS] Database updated via AI:", payload.model);
-      if (payload.model) {
-        // Invalidate both singular and plural keys to be safe
-        queryClient.invalidateQueries({ queryKey: [payload.model] });
-        queryClient.invalidateQueries({ queryKey: [payload.model + "s"] });
-      } else {
-        queryClient.invalidateQueries();
-      }
-      handleRefresh(); // Also refreshes overview
+    const modelPrefixes: Record<string, readonly (readonly unknown[])[]> = {
+      student: [["students"], ["student-stats"], ["student-lookup"], ["attendance-students"], ["attendance-stats"], ["overview"]],
+      teacher: [["teachers"], ["overview"]],
+      schoolclass: [["classes"], ["attendance-students"], ["attendance-stats"], ["overview"]],
+      application: [["admissions"], ["admissions-stats"], ["overview"]],
+      payment: [["payments"], ["invoice-stats"], ["overview"]],
+      invoice: [["invoices"], ["invoice-stats"], ["overview"]],
+      attendance: [["attendance"], ["attendance-stats"], ["overview"]],
+      homework: [["homework"], ["overview"]],
+      exam: [["exams"], ["school-results"], ["overview"]],
+      subject: [["subjects"], ["overview"]],
+      calendarevent: [["schedules"], ["ovSchedules"], ["overview"]],
+      announcement: [["announcements"], ["overview"]],
+      notification: [["notifications"]],
+    };
+    subscribe("database:updated", (payload: { model?: string } = {}) => {
+      const model = payload.model?.replace(/[^a-z]/gi, "").toLowerCase();
+      queueInvalidation(modelPrefixes[model || ""] || [["overview"]]);
     });
 
     return () => {
-      socket.off("settings:updated");
-      socket.off("database:updated");
-      socket.off("subject:created");
-      socket.off("subject:deleted");
-      socket.off("subjects:bulk_created");
-      socket.off("homework:created");
-      socket.off("homework:updated");
-      socket.off("homework:deleted");
-      socket.off("exam:created");
-      socket.off("exam:updated");
-      socket.off("exam:deleted");
-      socket.off("teacher:created");
-      socket.off("teacher:updated");
-      socket.off("teacher:deleted");
-      socket.off("class:created");
-      socket.off("class:deleted");
-      socket.off("attendance:bulk_marked");
-      socket.off("attendance:marked");
-      socket.off("payment:received");
-      socket.off("leave:created");
-      socket.off("leave:updated");
-      socket.off("announcement:created");
-      socket.off("announcement:deleted");
-      socket.off("notification:new");
-      socket.off("notification:system");
-      socket.off("school:updated");
-      socket.off("student:updated");
-      socket.off("dashboard:update");
-      socket.off("bus:attendance_updated");
-      socket.off("bus:deleted");
-      socket.off("route:deleted");
+      if (invalidationTimer) clearTimeout(invalidationTimer);
+      for (const [event, listener] of handlers) socket.off(event, listener);
     };
   }, [queryClient, user]);
 

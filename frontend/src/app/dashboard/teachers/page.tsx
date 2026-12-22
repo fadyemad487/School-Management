@@ -7,6 +7,7 @@ import { api } from "@/lib/api";
 import { useTranslation, type TranslationKey } from "@/lib/i18n";
 import TeacherWizard from "@/components/dashboard/TeacherWizard";
 import TeacherProfileModal from "@/components/dashboard/TeacherProfileModal";
+import { PaginationControls } from "@/components/shared/PaginationControls";
 
 const modalOverlayStyle: React.CSSProperties = { position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(15, 23, 42, 0.4)", backdropFilter: "blur(4px)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: "20px" };
 const modalContentStyle: React.CSSProperties = { width: "100%", maxWidth: "800px", background: "var(--glass-bg)", borderRadius: "24px", padding: "40px", maxHeight: "95vh", overflowY: "auto", border: "1px solid var(--glass-border)", boxShadow: "0 20px 40px rgba(0,0,0,0.1)" };
@@ -16,13 +17,17 @@ export default function TeachersPage() {
   const queryClient = useQueryClient();
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [page, setPage] = useState(1);
   const [selectedTeacher, setSelectedTeacher] = useState<any>(null);
   const [teacherToEdit, setTeacherToEdit] = useState<any>(null);
 
-  const { data, isLoading } = useQuery({
-    queryKey: ["teachers"],
-    queryFn: async () => (await api.get("/teachers")).data.data
+  const { data: teachersResponse, isLoading } = useQuery({
+    queryKey: ["teachers", page],
+    queryFn: async () => (await api.get("/teachers", { params: { page, limit: 25 } })).data,
+    staleTime: 30_000,
+    refetchOnMount: true,
   });
+  const data = Array.isArray(teachersResponse?.data) ? teachersResponse.data : [];
 
   const createMutation = useMutation({
     mutationFn: (payload: any) => api.post("/teachers", payload),
@@ -163,6 +168,7 @@ export default function TeachersPage() {
           </tbody>
         </table>
       </div>
+      <PaginationControls page={page} limit={teachersResponse?.meta?.limit || 25} total={teachersResponse?.meta?.total || 0} isAr={isAr} onPageChange={setPage} />
 
       {/* TEACHER WIZARD MODAL */}
       {isModalOpen && (

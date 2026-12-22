@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo } from "react";
+import React, { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { 
   FileText, 
@@ -27,11 +27,16 @@ import Link from "next/link";
 import { api } from "@/lib/api";
 import { useTranslation } from "@/lib/i18n";
 import { Modal } from "@/components/ui/Modal";
+import { PaginationControls } from "@/components/shared/PaginationControls";
+import { StudentLookupField } from "@/components/dashboard/StudentLookupField";
+import { useDebouncedValue } from "@/lib/useDebouncedValue";
 
 export default function InvoicesPage() {
   const { t, isAr } = useTranslation();
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
+  const [invoicePage, setInvoicePage] = useState(1);
+  const searchQuery = useDebouncedValue(search.trim(), 250);
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
   const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
@@ -67,13 +72,24 @@ export default function InvoicesPage() {
     value: ""
   });
 
-  const { data: invoices, isLoading } = useQuery({
-    queryKey: ["invoices"],
-    queryFn: async () => (await api.get("/invoices")).data.data
+  const invoiceQueryKey = ["invoices", invoicePage, searchQuery] as const;
+  const { data: invoiceResponse, isLoading } = useQuery({
+    queryKey: invoiceQueryKey,
+    queryFn: async () => (await api.get("/invoices", { params: { page: invoicePage, limit: 25, q: searchQuery || undefined } })).data,
+    staleTime: 30_000,
+    refetchOnMount: true,
   });
 
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+  const { data: invoiceStats } = useQuery({
+    queryKey: ["invoice-stats", todayStart.toISOString()],
+    queryFn: async () => (await api.get("/invoices/stats", { params: { from: todayStart.toISOString() } })).data.data,
+    staleTime: 30_000,
+  });
+
+  const invoices = Array.isArray(invoiceResponse?.data) ? invoiceResponse.data : [];
   const { data: grades } = useQuery({ queryKey: ["grades"], queryFn: () => api.get("/academic/grades").then(res => res.data.data) });
-  const { data: students } = useQuery({ queryKey: ["students"], queryFn: () => api.get("/students").then(res => res.data.data) });
 
   const bulkMutation = useMutation({
     mutationFn: async (data: any) => await api.post("/invoices/bulk", data),
@@ -116,11 +132,10 @@ export default function InvoicesPage() {
       await api.patch(`/invoices/${id}/toggle-access`, { isActive }),
     onMutate: async ({ id, isActive }) => {
       await queryClient.cancelQueries({ queryKey: ["invoices"] });
-      const previousInvoices = queryClient.getQueryData(["invoices"]);
-      // Optimistically update — cache is a plain array
-      queryClient.setQueryData(["invoices"], (old: any) => {
-        if (!Array.isArray(old)) return old;
-        return old.map((inv: any) => {
+      const previousInvoices = queryClient.getQueryData(invoiceQueryKey);
+      queryClient.setQueryData(invoiceQueryKey, (old: any) => {
+        if (!Array.isArray(old?.data)) return old;
+        return { ...old, data: old.data.map((inv: any) => {
           if (inv.id === id) {
             const updateCreds = (creds: any[]) => creds?.map((c: any) => ({ ...c, isActive })) || [];
             return {
@@ -135,14 +150,14 @@ export default function InvoicesPage() {
             };
           }
           return inv;
-        });
+        }) };
       });
       return { previousInvoices };
     },
     onError: (err: any, variables, context) => {
       // Rollback on error
       if (context?.previousInvoices) {
-        queryClient.setQueryData(["invoices"], context.previousInvoices);
+        queryClient.setQueryData(invoiceQueryKey, context.previousInvoices);
       }
       alert(isAr ? "فشل تحديث الحالة" : "Failed to update status");
     },
@@ -198,13 +213,7 @@ export default function InvoicesPage() {
     win?.print();
   };
 
-  const filteredInvoices = useMemo(() => {
-    if (!invoices) return [];
-    return invoices.filter((inv: any) => 
-      inv.student?.user?.fullName.toLowerCase().includes(search.toLowerCase()) ||
-      inv.notes?.toLowerCase().includes(search.toLowerCase())
-    );
-  }, [invoices, search]);
+  const filteredInvoices = invoices;
 
   return (
     <div className="invoices-module">
@@ -247,7 +256,7 @@ export default function InvoicesPage() {
           <div className="luxury-stat-inner">
             <h4 style={{ color: "var(--glass-text-secondary)", fontSize: "14px", fontWeight: 600 }}>{isAr ? "إجمالي المستحقات" : "Total Receivable"}</h4>
             <div className="value" style={{ fontSize: "32px", fontWeight: 800, marginTop: "8px", color: "var(--primary)" }}>
-              EGP {invoices?.reduce((acc: number, curr: any) => acc + Number(curr.remaining || 0), 0).toLocaleString()}
+              EGP {Number(invoiceStats?.totalReceivable || 0).toLocaleString()}
             </div>
           </div>
         </div>
@@ -256,7 +265,7 @@ export default function InvoicesPage() {
           <div className="luxury-stat-inner">
             <h4 style={{ color: "var(--glass-text-secondary)", fontSize: "14px", fontWeight: 600 }}>{isAr ? "فواتير غير مدفوعة" : "Unpaid Invoices"}</h4>
             <div className="value" style={{ fontSize: "32px", fontWeight: 800, marginTop: "8px", color: "#f59e0b" }}>
-              {invoices?.filter((i: any) => i.status === "UNPAID").length} {isAr ? "فاتورة" : "Invoices"}
+              {invoiceStats?.unpaidCount || 0} {isAr ? "فاتورة" : "Invoices"}
             </div>
           </div>
         </div>
@@ -265,7 +274,7 @@ export default function InvoicesPage() {
           <div className="luxury-stat-inner">
             <h4 style={{ color: "var(--glass-text-secondary)", fontSize: "14px", fontWeight: 600 }}>{isAr ? "المحصل اليوم" : "Collected Today"}</h4>
             <div className="value" style={{ fontSize: "32px", fontWeight: 800, marginTop: "8px", color: "#10b981" }}>
-              EGP {invoices?.filter((i: any) => new Date(i.updatedAt).toDateString() === new Date().toDateString()).reduce((acc: number, curr: any) => acc + Number(curr.paid || 0), 0).toLocaleString()}
+              EGP {Number(invoiceStats?.collectedToday || 0).toLocaleString()}
             </div>
           </div>
         </div>
@@ -282,7 +291,7 @@ export default function InvoicesPage() {
               className="glass-input" 
               style={{ paddingLeft: isAr ? "12px" : "40px", paddingRight: isAr ? "40px" : "12px", height: "42px", width: "100%", background: "var(--glass-input-bg)", border: "1px solid var(--glass-input-border)", color: "var(--glass-text-primary)", borderRadius: "10px", outline: "none" }}
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => { setSearch(e.target.value); setInvoicePage(1); }}
             />
           </div>
         </div>
@@ -403,6 +412,7 @@ export default function InvoicesPage() {
           </tbody>
         </table>
       </div>
+      <PaginationControls page={invoicePage} limit={invoiceResponse?.meta?.limit || 25} total={invoiceResponse?.meta?.total || 0} isAr={isAr} onPageChange={setInvoicePage} />
 
       {/* Bulk Generation Modal */}
       <Modal
@@ -451,7 +461,7 @@ export default function InvoicesPage() {
         <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
           <div>
             <label style={{ display: "block", marginBottom: "8px", fontSize: "14px", fontWeight: 600 }}>{t('field_student')}</label>
-            <select style={{ width: "100%", padding: "12px", borderRadius: "10px", background: "var(--glass-input-bg)", border: "1px solid var(--glass-input-border)", color: "var(--glass-text-primary)" }} value={invoiceData.studentId} onChange={e => setInvoiceData({...invoiceData, studentId: e.target.value})}><option value="">{t('select_student')}</option>{students?.map((s: any) => <option key={s.id} value={s.id} style={{color:'#000'}}>{s.user?.fullName}</option>)}</select>
+            <StudentLookupField value={invoiceData.studentId} onChange={studentId => setInvoiceData({ ...invoiceData, studentId })} placeholder={t('select_student')} isAr={isAr} required />
           </div>
           <div>
             <label style={{ display: "block", marginBottom: "8px", fontSize: "14px", fontWeight: 600 }}>{t('field_fee_type')}</label>
